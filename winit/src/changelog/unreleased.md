@@ -87,3 +87,4 @@ changelog entry.
 - On Windows, entering fullscreen, through `Window::set_fullscreen` or at creation, no longer
   activates a hidden window, which its show activates, nor a window created with
   `WindowAttributes::with_active(false)`, and leaving fullscreen no longer shows a hidden window.
+- On Android, exit the event loop when the `Activity` is destroyed, and allow a new one once it has been dropped.
