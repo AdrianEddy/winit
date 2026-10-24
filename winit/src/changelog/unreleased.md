@@ -63,5 +63,10 @@ changelog entry.
 - Fix `RgbaIcon::new` and `CustomCursorSource::from_rgba` rejecting every valid
   RGBA buffer.
 - On macOS, fix text selected from the Character Viewer not producing an IME commit.
+- On macOS, fix a panic ("tried to handle event while another event is
+  currently being handled") when a nested run loop runs inside an event
+  handler, such as a modal `NSAlert` or `NSOpenPanel` or a drag-tracking
+  session, and the event loop proxy is woken or an event is queued meanwhile.
+  Such calls are now delivered once the outer handler returns.
 - On Wayland, fix text not being copied to some application due to missing some mime types.
 - On Windows, fix incorrect detection of the system theme.
