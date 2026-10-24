@@ -36,6 +36,12 @@ use crate::platform_impl;
 /// Use [`EventLoop::from_backend`] to supply an external [`EventLoopProvider`] instead of
 /// the built-in backend selected for the target platform.
 ///
+/// ## Platform-specific
+///
+/// - **X11:** When the event loop exits, or is dropped, while the application owns the clipboard,
+///   the clipboard is handed over to the clipboard manager, if one is running, so that it outlives
+///   the application. Exiting or dropping it waits for the manager to save it, for up to 5 seconds.
+///
 /// [`Window`]: crate::window::Window
 #[derive(Debug)]
 pub struct EventLoop {
