@@ -146,6 +146,9 @@ pub enum WindowEvent {
     ///
     /// This event is sent to the window receiving the drag-and-drop event or requesting clipboard
     /// data (see [`crate::event_loop::ActiveEventLoop::fetch_data_transfer`]).
+    ///
+    /// A fetch that fails after `fetch_data_transfer` returned its serial is answered by this
+    /// event too: the methods of `value` that read the data then return the error.
     DataTransferReceived {
         /// ID of the data transfer object, see
         /// [`crate::event_loop::ActiveEventLoop::data_transfer`].
