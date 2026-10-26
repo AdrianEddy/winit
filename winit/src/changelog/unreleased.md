@@ -90,3 +90,5 @@ changelog entry.
   handler, such as a modal `NSAlert` or `NSOpenPanel` or a drag-tracking
   session, and the event loop proxy is woken or an event is queued meanwhile.
   Such calls are now delivered once the outer handler returns.
+- On Wayland, fix `Window::current_monitor` panicking when another library on the
+  same connection, such as an embedded browser, binds `wl_output`s of its own.
