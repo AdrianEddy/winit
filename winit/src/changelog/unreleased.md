@@ -69,4 +69,6 @@ changelog entry.
   session, and the event loop proxy is woken or an event is queued meanwhile.
   Such calls are now delivered once the outer handler returns.
 - On Wayland, fix text not being copied to some application due to missing some mime types.
+- On Wayland, fix `Window::current_monitor` panicking when another library on the
+  same connection, such as an embedded browser, binds `wl_output`s of its own.
 - On Windows, fix incorrect detection of the system theme.
