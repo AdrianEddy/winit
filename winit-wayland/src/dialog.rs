@@ -82,8 +82,6 @@ impl Dialog {
             (dialog_state, window_id, window_requests)
         };
 
-        // Setup the event sync to insert `WindowEvents` right from the window.
-        let window_events_sink = state.window_events_sink.clone();
         let event_loop_awakener = event_loop_window_target.event_loop_awakener.clone();
 
         Ok(Box::new(Self {
@@ -96,7 +94,6 @@ impl Dialog {
                     window_requests,
                     monitors,
                     event_loop_awakener,
-                    window_events_sink,
                     xdg_activation,
                     attention_requested: Arc::new(AtomicBool::new(false)),
                     compositor: state.compositor_state.clone(),

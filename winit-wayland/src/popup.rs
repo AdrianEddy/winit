@@ -189,9 +189,6 @@ impl Popup {
 
         let popup_state = Arc::new(Mutex::new(popup_state));
 
-        // Setup the event sync to insert `WindowEvents` right from the window.
-        let window_events_sink = state.window_events_sink.clone();
-
         let (window_id, window_requests) = finish_window_setup(
             event_loop_window_target,
             &mut state,
@@ -214,7 +211,6 @@ impl Popup {
                     window_requests,
                     monitors,
                     event_loop_awakener,
-                    window_events_sink,
 
                     xdg_activation,
                     attention_requested: Arc::new(AtomicBool::new(false)),

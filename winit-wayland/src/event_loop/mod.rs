@@ -425,26 +425,7 @@ impl EventLoop {
             }
         }
 
-        // Push the events directly from the window.
-        self.with_state(|state| {
-            buffer_sink.append(&mut state.window_events_sink.lock().unwrap());
-        });
-        for event in buffer_sink.drain() {
-            match event {
-                Event::WindowEvent { window_id, event } => {
-                    // Never send events for a window the event loop no longer manages: it
-                    // already got `Destroyed`, or its creation failed.
-                    if self.with_state(|state| state.windows.get_mut().contains_key(&window_id)) {
-                        app.window_event(&self.active_event_loop, window_id, event)
-                    }
-                },
-                Event::DeviceEvent { event } => {
-                    app.device_event(&self.active_event_loop, None, event)
-                },
-            }
-        }
-
-        // Handle non-synthetic events.
+        // Deliver the events the dispatch pushed, in the order it pushed them.
         self.with_state(|state| {
             buffer_sink.append(&mut state.events_sink);
         });
