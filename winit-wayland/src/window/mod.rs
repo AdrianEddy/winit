@@ -169,8 +169,6 @@ impl Window {
         )?;
 
         let event_loop_awakener = event_loop_window_target.event_loop_awakener.clone();
-        // Setup the event sync to insert `WindowEvents` right from the window.
-        let window_events_sink = state.window_events_sink.clone();
 
         Ok(Self {
             common: WindowCommon {
@@ -182,7 +180,6 @@ impl Window {
                     window_requests,
                     monitors,
                     event_loop_awakener,
-                    window_events_sink,
 
                     compositor,
 
