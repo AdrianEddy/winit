@@ -598,6 +598,32 @@ impl OutputHandler for WinitState {
     }
 }
 
+/// Whether a window's surface, entering an output whose integer scale is `output_scale`, takes the
+/// scale the protocol prefers before any report: 1.
+///
+/// A compositor that has reported no scale for the surface prefers 1: on a `wl_surface` of version
+/// 6, "Before receiving this event the preferred buffer scale for this surface is 1"
+/// (`preferred_buffer_scale`), and `wp_fractional_scale_v1` states no other initial value. The
+/// window keeps the scale it took at creation until its surface enters an output whose scale
+/// differs from it. Below version 6 without fractional scaling, sctk has reported the entered
+/// outputs' scale before the surface's enter.
+///
+/// A scale with a fraction never came from an output: a window or popup takes it from its parent,
+/// whose compositor reported it. That compositor reports, so its report for this surface is the
+/// one to wait for, and comparing a fraction with an integer output scale would apply 1 before it.
+fn enter_default_applies(
+    fractional_scaling: bool,
+    surface_version: u32,
+    scale_reported: bool,
+    window_scale: f64,
+    output_scale: i32,
+) -> bool {
+    if !fractional_scaling && surface_version < 6 {
+        return false;
+    }
+    !scale_reported && window_scale.fract() == 0.0 && f64::from(output_scale) != window_scale
+}
+
 impl CompositorHandler for WinitState {
     fn transform_changed(
         &mut self,
@@ -616,22 +642,19 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        // A compositor that has reported no scale for the surface prefers 1: on a `wl_surface` of
-        // version 6, "Before receiving this event the preferred buffer scale for this surface is 1"
-        // (`preferred_buffer_scale`), and `wp_fractional_scale_v1` states no other initial value.
-        // The window keeps the scale it took at creation until the surface enters an output whose
-        // scale differs from it. Below version 6 without fractional scaling, sctk has reported the
-        // entered outputs' scale before this call.
-        if self.fractional_scaling_manager.is_none() && surface.version() < 6 {
-            return;
-        }
         let Some(output_scale) = output.data::<OutputData>().map(OutputData::scale_factor) else {
             return;
         };
         let default_applies = match self.windows.get_mut().get(&super::make_wid(surface)) {
             Some(window) => {
                 let window = window.lock().unwrap();
-                !window.scale_reported() && f64::from(output_scale) != window.scale_factor()
+                enter_default_applies(
+                    self.fractional_scaling_manager.is_some(),
+                    surface.version(),
+                    window.scale_reported(),
+                    window.scale_factor(),
+                    output_scale,
+                )
             },
             None => false,
         };
@@ -714,3 +737,35 @@ impl WindowCompositorUpdate {
 
 sctk::delegate_dispatch2!(WinitState);
 sctk::delegate_registry!(WinitState);
+
+#[cfg(test)]
+mod tests {
+    use super::enter_default_applies;
+
+    /// Below version 6 without fractional scaling the entered outputs' scale is reported by sctk,
+    /// so there is no default to apply.
+    #[test]
+    fn the_default_needs_version_6_or_fractional_scaling() {
+        assert!(!enter_default_applies(false, 5, false, 2.0, 1));
+        assert!(enter_default_applies(false, 6, false, 2.0, 1));
+        assert!(enter_default_applies(true, 5, false, 2.0, 1));
+    }
+
+    /// An unreported window takes 1 only on an output of another scale, and never once reported.
+    #[test]
+    fn the_default_applies_only_to_an_unreported_scale_another_output_has_not() {
+        assert!(enter_default_applies(true, 6, false, 2.0, 1));
+        assert!(!enter_default_applies(true, 6, false, 2.0, 2), "the output's own scale");
+        assert!(!enter_default_applies(true, 6, true, 2.0, 1), "a reported scale");
+        assert!(enter_default_applies(true, 6, false, 1.0, 2));
+    }
+
+    /// A popup or child window at its parent's fractional scale waits for its own report: the
+    /// fraction never equals an output's integer scale, and 1 there would be a step 1.5 → 1 → 1.5.
+    #[test]
+    fn a_fractional_scale_from_a_parent_waits_for_the_report() {
+        assert!(!enter_default_applies(true, 6, false, 1.5, 2));
+        assert!(!enter_default_applies(true, 6, false, 1.5, 1));
+        assert!(!enter_default_applies(true, 6, false, 1.25, 1));
+    }
+}
