@@ -73,6 +73,26 @@ pub trait ActiveEventLoopExtWayland {
     /// [`ApplicationHandler::about_to_wait`]: winit_core::application::ApplicationHandler::about_to_wait
     /// [`ActiveEventLoop::available_monitors`]: winit_core::event_loop::ActiveEventLoop::available_monitors
     fn monitors_generation(&self) -> Option<u64>;
+
+    /// A count that grows by one each time a window's surface enters or leaves a monitor, or
+    /// [`None`] if the [`ActiveEventLoop`] does not use Wayland.
+    ///
+    /// The compositor tells a surface which outputs it is on (`wl_surface.enter` and
+    /// `wl_surface.leave`), and [`Window::current_monitor`] is the one it entered first. Wayland
+    /// reports no window position, so no [`WindowEvent::Moved`] announces that a window is on
+    /// another monitor, and a window that keeps its scale gets no
+    /// [`WindowEvent::ScaleFactorChanged`] for it either: where it first lands, or when it is
+    /// dragged to a monitor of the same scale. The count moves for each enter and leave of a
+    /// window's or popup's surface, and the event loop
+    /// then runs [`ApplicationHandler::about_to_wait`] even if nothing else happened: an
+    /// application that keeps the count it last read can compare it there, and read its windows'
+    /// [`Window::current_monitor`] again when it differs.
+    ///
+    /// [`Window::current_monitor`]: winit_core::window::Window::current_monitor
+    /// [`WindowEvent::Moved`]: winit_core::event::WindowEvent::Moved
+    /// [`WindowEvent::ScaleFactorChanged`]: winit_core::event::WindowEvent::ScaleFactorChanged
+    /// [`ApplicationHandler::about_to_wait`]: winit_core::application::ApplicationHandler::about_to_wait
+    fn window_outputs_generation(&self) -> Option<u64>;
 }
 
 impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
@@ -85,6 +105,12 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
     fn monitors_generation(&self) -> Option<u64> {
         let event_loop = self.cast_ref::<ActiveEventLoop>()?;
         Some(event_loop.state.borrow().monitors_generation)
+    }
+
+    #[inline]
+    fn window_outputs_generation(&self) -> Option<u64> {
+        let event_loop = self.cast_ref::<ActiveEventLoop>()?;
+        Some(event_loop.state.borrow().window_outputs_generation)
     }
 }
 
