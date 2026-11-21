@@ -152,6 +152,11 @@ pub struct WindowState {
     /// configure.
     initial_size: Option<Size>,
 
+    /// The minimum and maximum surface sizes the user gave at creation. Removed on the first
+    /// configure, which converts them again, at the scale the window has then.
+    initial_min_surface_size: Option<Size>,
+    initial_max_surface_size: Option<Size>,
+
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
@@ -245,9 +250,11 @@ impl WindowState {
             scale_reported: false,
             shm: winit_state.shm.wl_shm().clone(),
             image_pool: winit_state.image_pool.clone(),
-            size: initial_size.to_logical(1.),
-            stateless_size: initial_size.to_logical(1.),
+            size: initial_size.to_logical(scale_factor),
+            stateless_size: initial_size.to_logical(scale_factor),
             initial_size: Some(initial_size),
+            initial_min_surface_size: None,
+            initial_max_surface_size: None,
             theme,
             title: String::default(),
             transparent: false,
@@ -640,6 +647,30 @@ impl WindowState {
     #[inline]
     pub fn theme(&self) -> Option<Theme> {
         self.theme
+    }
+
+    /// Set the minimum and maximum surface sizes the user gave at creation, at the window's scale,
+    /// and keep them for the first configure (`reapply_initial_surface_size_limits`).
+    pub fn set_initial_surface_size_limits(&mut self, min: Option<Size>, max: Option<Size>) {
+        self.set_min_surface_size(min.map(|size| size.to_logical(self.scale_factor)));
+        self.set_max_surface_size(max.map(|size| size.to_logical(self.scale_factor)));
+        self.initial_min_surface_size = min;
+        self.initial_max_surface_size = max;
+    }
+
+    /// At the first configure, set the size limits again at the window's scale, which may have
+    /// changed since its creation: the limits the user gave, or the size for a window that is not
+    /// resizable (`set_resizable`).
+    fn reapply_initial_surface_size_limits(&mut self) {
+        let min = self.initial_min_surface_size.take();
+        let max = self.initial_max_surface_size.take();
+        if self.resizable {
+            self.set_min_surface_size(min.map(|size| size.to_logical(self.scale_factor)));
+            self.set_max_surface_size(max.map(|size| size.to_logical(self.scale_factor)));
+        } else {
+            self.set_min_surface_size(Some(self.size));
+            self.set_max_surface_size(Some(self.size));
+        }
     }
 
     /// Reload the hints for minimum and maximum sizes.

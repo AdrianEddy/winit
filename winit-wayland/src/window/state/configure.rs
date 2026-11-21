@@ -70,6 +70,7 @@ impl WindowState {
         if let Some(initial_size) = self.initial_size.take() {
             self.size = initial_size.to_logical(self.scale_factor());
             self.stateless_size = self.size;
+            self.reapply_initial_surface_size_limits();
         }
 
         if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
