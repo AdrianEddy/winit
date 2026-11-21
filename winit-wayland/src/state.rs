@@ -92,6 +92,9 @@ pub struct WinitState {
     /// time, each later change to an output's description, and each output removed.
     pub monitors_generation: u64,
 
+    /// The number of times so far a window's surface entered or left one of `monitors`.
+    pub window_outputs_generation: u64,
+
     /// Sink to accumulate window events from the compositor, which is latter dispatched in
     /// event loop run.
     pub events_sink: EventSink,
@@ -248,6 +251,7 @@ impl WinitState {
 
             monitors: Arc::new(Mutex::new(monitors)),
             monitors_generation: 0,
+            window_outputs_generation: 0,
             events_sink: EventSink::new(),
             loop_handle,
             // Make it true by default.
@@ -322,6 +326,13 @@ impl WinitState {
     /// `about_to_wait` for it: the application may read the new list there.
     fn monitors_changed(&mut self) {
         self.monitors_generation += 1;
+        self.dispatched_events = true;
+    }
+
+    /// Count a window's surface entering or leaving a monitor, and have the event loop run
+    /// `about_to_wait` for it: the application may read the window's current monitor there.
+    fn window_outputs_changed(&mut self) {
+        self.window_outputs_generation += 1;
         self.dispatched_events = true;
     }
 
@@ -479,6 +490,46 @@ impl OutputHandler for WinitState {
     }
 }
 
+/// What a surface's enter of an output changes: whether it counts as a window's surface entering
+/// one of the monitors, and whether the window takes the protocol's default scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Enter {
+    counts: bool,
+    applies_default: bool,
+}
+
+/// The surface's window, if it is one: whether its scale has been reported, and the scale.
+#[derive(Clone, Copy, Debug)]
+struct WindowScale {
+    reported: bool,
+    scale: f64,
+}
+
+/// A surface entering an output: `window` if the surface is a window's, `output_scale` if the
+/// output is one of the monitors (an output another client of the connection bound carries no
+/// monitor data). Every enter of a monitor by a window's surface counts, whether or not the
+/// default applies to it.
+fn enter_outcome(
+    window: Option<WindowScale>,
+    output_scale: Option<i32>,
+    fractional_scaling: bool,
+    surface_version: u32,
+) -> Enter {
+    match (window, output_scale) {
+        (Some(window), Some(output_scale)) => Enter {
+            counts: true,
+            applies_default: enter_default_applies(
+                fractional_scaling,
+                surface_version,
+                window.reported,
+                window.scale,
+                output_scale,
+            ),
+        },
+        _ => Enter { counts: false, applies_default: false },
+    }
+}
+
 /// Whether a window's surface, entering an output whose integer scale is `output_scale`, takes the
 /// scale the protocol prefers before any report: 1.
 ///
@@ -523,23 +574,21 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        let Some(output_scale) = output.data::<OutputData>().map(OutputData::scale_factor) else {
-            return;
-        };
-        let default_applies = match self.windows.get_mut().get(&super::make_wid(surface)) {
-            Some(window) => {
-                let window = window.lock().unwrap();
-                enter_default_applies(
-                    self.fractional_scaling_manager.is_some(),
-                    surface.version(),
-                    window.scale_reported(),
-                    window.scale_factor(),
-                    output_scale,
-                )
-            },
-            None => false,
-        };
-        if default_applies {
+        let output_scale = output.data::<OutputData>().map(OutputData::scale_factor);
+        let window = self.windows.get_mut().get(&super::make_wid(surface)).map(|window| {
+            let window = window.lock().unwrap();
+            WindowScale { reported: window.scale_reported(), scale: window.scale_factor() }
+        });
+        let enter = enter_outcome(
+            window,
+            output_scale,
+            self.fractional_scaling_manager.is_some(),
+            surface.version(),
+        );
+        if enter.counts {
+            self.window_outputs_changed();
+        }
+        if enter.applies_default {
             self.scale_factor_changed(surface, 1.0, false);
         }
     }
@@ -548,9 +597,13 @@ impl CompositorHandler for WinitState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
-        _: &WlOutput,
+        surface: &WlSurface,
+        output: &WlOutput,
     ) {
+        let is_monitor = output.data::<OutputData>().is_some();
+        if is_monitor && self.windows.get_mut().contains_key(&super::make_wid(surface)) {
+            self.window_outputs_changed();
+        }
     }
 
     fn scale_factor_changed(
@@ -621,7 +674,33 @@ sctk::delegate_registry!(WinitState);
 
 #[cfg(test)]
 mod tests {
-    use super::enter_default_applies;
+    use super::{Enter, WindowScale, enter_default_applies, enter_outcome};
+
+    const UNREPORTED_2: WindowScale = WindowScale { reported: false, scale: 2.0 };
+
+    /// A window's surface entering a monitor counts, also where no default can apply (below
+    /// version 6 without fractional scaling, a reported scale, the output's own scale).
+    #[test]
+    fn every_enter_of_a_monitor_by_a_window_counts() {
+        let count_only = Enter { counts: true, applies_default: false };
+        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(1), false, 5), count_only);
+        let reported = WindowScale { reported: true, scale: 2.0 };
+        assert_eq!(enter_outcome(Some(reported), Some(1), true, 6), count_only);
+        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(2), true, 6), count_only);
+        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(1), true, 6), Enter {
+            counts: true,
+            applies_default: true
+        });
+    }
+
+    /// A surface that is no window's (a cursor, a drag icon) and an output that is no monitor (one
+    /// another client of the connection bound) change nothing.
+    #[test]
+    fn other_surfaces_and_outputs_change_nothing() {
+        let nothing = Enter { counts: false, applies_default: false };
+        assert_eq!(enter_outcome(None, Some(1), true, 6), nothing);
+        assert_eq!(enter_outcome(Some(UNREPORTED_2), None, true, 6), nothing);
+    }
 
     /// Below version 6 without fractional scaling the entered outputs' scale is reported by sctk,
     /// so there is no default to apply.
