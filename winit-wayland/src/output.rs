@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
-use dpi::{LogicalPosition, PhysicalPosition};
+use dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use sctk::output::{Mode, OutputData};
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::protocol::wl_output::WlOutput;
@@ -143,6 +143,16 @@ impl LogicalRect {
         }
     }
 
+    /// The top-left corner.
+    pub(crate) fn position(&self) -> LogicalPosition<i32> {
+        LogicalPosition::new(self.left as i32, self.top as i32)
+    }
+
+    /// The width and height.
+    pub(crate) fn size(&self) -> LogicalSize<i32> {
+        LogicalSize::new((self.right - self.left + 1) as i32, (self.bottom - self.top + 1) as i32)
+    }
+
     /// The centre, rounded toward zero.
     fn center(&self) -> (i64, i64) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
@@ -202,6 +212,8 @@ pub(crate) fn output_for_window(outputs: &[LogicalRect], window: LogicalRect) ->
 
 #[cfg(test)]
 mod tests {
+    use dpi::{LogicalPosition, LogicalSize};
+
     use super::{LogicalRect, output_for_window};
 
     /// A at 2x (2560x1440 pixels, 1280x720 logical) at the origin, B at 1x (1920x1080) to its
@@ -213,6 +225,10 @@ mod tests {
     fn rectangles_have_inclusive_edges() {
         assert_eq!(LogicalRect::new((0, 0), (1280, 720)), A);
         assert_eq!(LogicalRect::new((1280, 0), (1920, 1080)), B);
+        assert_eq!(
+            (B.position(), B.size()),
+            (LogicalPosition::new(1280, 0), LogicalSize::new(1920, 1080))
+        );
         assert!(A.contains((1279, 719)));
         assert!(!A.contains((1280, 0)));
         // Side by side, they share no point.
@@ -233,6 +249,17 @@ mod tests {
         // A fractional scale shows only in the logical size.
         let rect = LogicalRect::of_output((0, 0), (2880, 1800), 2, Some(((0, 0), (1920, 1200))));
         assert_eq!(rect, LogicalRect::new((0, 0), (1920, 1200)));
+    }
+
+    /// At a fractional scale the compositor advertises the scale rounded up: 1.5 is a `wl_output`
+    /// scale of 2. The mode over that scale is not the output's logical size; `xdg_output`'s is.
+    #[test]
+    fn a_fractionally_scaled_output_keeps_its_xdg_output_size() {
+        let rect = LogicalRect::of_output((0, 0), (2880, 1620), 2, Some(((1920, 0), (1920, 1080))));
+        assert_eq!(
+            (rect.position(), rect.size()),
+            (LogicalPosition::new(1920, 0), LogicalSize::new(1920, 1080))
+        );
     }
 
     #[test]
