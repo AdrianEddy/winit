@@ -767,10 +767,11 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   factors otherwise.
     ///
     ///   Until the compositor suggests one, a window takes the scale of the output it is expected
-    ///   on: a window with a parent takes its parent's scale; a window made fullscreen on a
-    ///   monitor, that monitor's; any other window, the scale of the output its requested position
-    ///   and surface size place it on. A compositor that suggests none prefers 1, which the window
-    ///   takes when it first enters an output of another scale.
+    ///   on: a window made fullscreen on a monitor, that monitor's; else a window with a parent,
+    ///   its parent's scale; any other window, the scale of the output its requested position and
+    ///   surface size place it on. A compositor that suggests none prefers 1, which a window at an
+    ///   integer scale takes when it first enters an output of another scale; a fractional scale,
+    ///   which only a parent gives, waits for the compositor's own suggestion.
     ///
     ///   The monitor scale factor may differ from the window scale factor.
     /// - **iOS:** Scale factors are set by Apple to the value that best suits the device, and range
