@@ -6,7 +6,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use dpi::{LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
+use dpi::{
+    LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size,
+};
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::shell::WaylandSurface;
 use sctk::shell::xdg::window::WindowDecorations;
@@ -16,7 +18,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel;
 use winit_core::cursor::Cursor;
 use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
 use winit_core::event_loop::AsyncRequestSerial;
-use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
+use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest, ImeRequestError, ResizeDirection, Theme,
     UserAttentionType, Window as CoreWindow, WindowAttributes, WindowButtons, WindowId,
@@ -131,6 +133,24 @@ type SetupResults =
 /// and its scale factor.
 pub(crate) type ToplevelParent = (WindowParent, xdg_toplevel::XdgToplevel, f64);
 
+/// The scale of the output a new top-level window is expected on (`output::output_for_window`), for
+/// its requested position (the origin without one) and surface size in logical pixels: a physical
+/// position or size is taken at the first output's scale. Without outputs, 1.
+fn initial_output_scale(
+    monitors: &[output::MonitorHandle],
+    position: Option<Position>,
+    size: Size,
+) -> f64 {
+    let Some(first) = monitors.first() else { return 1.0 };
+    let scale_factor = first.scale_factor();
+    let position: LogicalPosition<i32> =
+        position.map_or(LogicalPosition::new(0, 0), |position| position.to_logical(scale_factor));
+    let size: LogicalSize<i32> = size.to_logical(scale_factor);
+    let window = output::LogicalRect::new((position.x, position.y), (size.width, size.height));
+    let outputs: Vec<_> = monitors.iter().map(output::MonitorHandle::logical_geometry).collect();
+    monitors[output::output_for_window(&outputs, window)].scale_factor()
+}
+
 impl Window {
     pub(crate) fn new(
         event_loop_window_target: &ActiveEventLoop,
@@ -144,7 +164,10 @@ impl Window {
 
         let monitors = state.monitors.clone();
 
-        let surface = state.compositor_state.create_surface(&queue_handle);
+        // sctk passes a surface's scale on only when it differs from the one it stored, so the
+        // stored one starts at 0, which no report carries ("The compositor shall emit a scale value
+        // greater than 0"): the first report always reaches the window, whatever its placeholder.
+        let surface = state.compositor_state.create_surface_with_data(&queue_handle, None, 0, ());
         let compositor = state.compositor_state.clone();
         let display = event_loop_window_target.handle.connection.display();
 
@@ -229,15 +252,24 @@ impl Window {
         surface: &WlSurface,
         parent: Option<ToplevelParent>,
     ) -> Result<SetupResults, CreateWindowError> {
-        let (parent, parent_xdg_toplevel, scale_factor) = match parent {
+        let (parent, parent_xdg_toplevel, parent_scale_factor) = match parent {
             Some((parent, xdg_toplevel, scale_factor)) => {
-                (Some(parent), Some(xdg_toplevel), scale_factor)
+                (Some(parent), Some(xdg_toplevel), Some(scale_factor))
             },
-            None => (None, None, 1.0),
+            None => (None, None, None),
         };
         let parent_state = parent.as_ref().map(|parent| parent.state.clone());
 
         let size: Size = attributes.surface_size.unwrap_or(LogicalSize::new(800., 600.).into());
+        // The compositor reports the surface's scale when it chooses to, which can be only once
+        // the surface is mapped. Until then the window takes the scale of the output it is
+        // expected on: a window with a parent takes its parent's scale, a window made fullscreen
+        // on an output is on that output, and any other is on the output its requested rectangle
+        // chooses.
+        let scale_factor = parent_scale_factor.unwrap_or_else(|| match &attributes.fullscreen {
+            Some(Fullscreen::Borderless(Some(monitor))) => monitor.scale_factor(),
+            _ => initial_output_scale(&state.monitors.lock().unwrap(), attributes.position, size),
+        });
         let WindowAttributesWayland { name: app_name, activation_token, prefer_csd, .. } =
             *attributes
                 .platform
