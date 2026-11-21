@@ -152,10 +152,12 @@ pub struct WindowState {
     /// configure.
     initial_size: Option<Size>,
 
-    /// The minimum and maximum surface sizes the user gave at creation. Removed on the first
-    /// configure, which converts them again, at the scale the window has then.
+    /// The minimum and maximum surface sizes and the resize increments the user gave at creation.
+    /// Removed on the first configure, which converts them again, at the scale the window has
+    /// then.
     initial_min_surface_size: Option<Size>,
     initial_max_surface_size: Option<Size>,
+    initial_resize_increments: Option<Size>,
 
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
@@ -255,6 +257,7 @@ impl WindowState {
             initial_size: Some(initial_size),
             initial_min_surface_size: None,
             initial_max_surface_size: None,
+            initial_resize_increments: None,
             theme,
             title: String::default(),
             transparent: false,
@@ -658,10 +661,22 @@ impl WindowState {
         self.initial_max_surface_size = max;
     }
 
-    /// At the first configure, set the size limits again at the window's scale, which may have
-    /// changed since its creation: the limits the user gave, or the size for a window that is not
-    /// resizable (`set_resizable`).
+    /// Set the resize increments the user gave at creation, at the window's scale, and keep them
+    /// for the first configure (`reapply_initial_surface_size_limits`).
+    pub fn set_initial_resize_increments(&mut self, increments: Option<Size>) {
+        self.set_resize_increments(increments.map(|size| size.to_logical(self.scale_factor)));
+        self.initial_resize_increments = increments;
+    }
+
+    /// At the first configure, set the size limits and the resize increments again at the window's
+    /// scale, which may have changed since its creation: the limits and increments the user gave,
+    /// or the size for a window that is not resizable (`set_resizable`). This runs before the
+    /// configure's size is snapped to the increments.
     fn reapply_initial_surface_size_limits(&mut self) {
+        let increments = self.initial_resize_increments.take();
+        if increments.is_some() {
+            self.set_resize_increments(increments.map(|size| size.to_logical(self.scale_factor)));
+        }
         let min = self.initial_min_surface_size.take();
         let max = self.initial_max_surface_size.take();
         if self.resizable {
