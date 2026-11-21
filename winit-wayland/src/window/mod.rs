@@ -112,23 +112,28 @@ impl Window {
                 .and_then(|p| p.cast::<WindowAttributesWayland>().ok())
                 .unwrap_or_default();
 
-        let mut scale_factor = None;
+        let mut parent_scale_factor = None;
         if let Some(RawWindowHandle::Wayland(handle)) = attributes.parent_window() {
             if let Some(s) =
                 state.windows.borrow().get(&WindowId::from_raw(handle.surface.as_ptr() as usize))
             {
-                scale_factor = Some(s.lock().unwrap().scale_factor());
+                parent_scale_factor = Some(s.lock().unwrap().scale_factor());
             }
         }
         // The compositor reports the surface's scale when it chooses to, which can be only once
         // the surface is mapped. Until then the window takes the scale of the output it is
-        // expected on: a window with a parent takes its parent's scale, a window made fullscreen
-        // on an output is on that output, and any other is on the output its requested rectangle
-        // chooses.
-        let scale_factor = scale_factor.unwrap_or_else(|| match &attributes.fullscreen {
+        // expected on. A window made fullscreen on an output is on that output. A window given a
+        // parent takes its parent's scale: an application gives a window a parent to show it with
+        // that window, and the parent's scale is one the compositor reported. The compositor is
+        // not told of the parent (this backend sends no `xdg_toplevel.set_parent`), so it places
+        // the window as any other, and the parent's output is a guess as the rectangle's is. Any
+        // other window is on the output its requested rectangle chooses.
+        let scale_factor = match &attributes.fullscreen {
             Some(Fullscreen::Borderless(Some(monitor))) => monitor.scale_factor(),
-            _ => initial_output_scale(&monitors.lock().unwrap(), attributes.position, size),
-        });
+            _ => parent_scale_factor.unwrap_or_else(|| {
+                initial_output_scale(&monitors.lock().unwrap(), attributes.position, size)
+            }),
+        };
 
         let mut window_state = WindowState::new(
             event_loop_window_target,
