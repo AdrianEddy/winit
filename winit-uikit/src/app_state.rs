@@ -17,7 +17,7 @@ use objc2_core_foundation::{
 };
 use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView};
 use winit_common::core_foundation::EventLoopProxy;
-use winit_common::event_handler::EventHandler;
+use winit_common::event_handler::{CoalescedEvent, EventHandler};
 use winit_core::application::ApplicationHandler;
 use winit_core::event::{StartCause, SurfaceSizeWriter, WindowEvent};
 use winit_core::event_loop::ControlFlow;
@@ -52,7 +52,9 @@ pub(crate) enum EventWrapper {
         event: WindowEvent,
     },
     ScaleFactorChanged(ScaleFactorChanged),
-    ProxyWakeUp,
+    /// The event loop proxy's wake-up: one queued stands for every signal performed until it is
+    /// delivered.
+    ProxyWakeUp(CoalescedEvent),
 }
 
 #[derive(Debug)]
@@ -85,8 +87,7 @@ pub(crate) struct AppState {
     control_flow: Cell<ControlFlow>,
     waker: EventLoopWaker,
     event_loop_proxy: Arc<EventLoopProxy>,
-    /// Whether an `EventWrapper::ProxyWakeUp` waits to be delivered: one stands for every signal
-    /// performed until it is.
+    /// Whether an `EventWrapper::ProxyWakeUp` waits to be delivered, kept by its token.
     proxy_wake_up_queued: Cell<bool>,
     queued_events: Cell<Vec<EventWrapper>>,
     queued_gpu_redraws: Cell<HashSet<Retained<WinitUIWindow>>>,
@@ -118,8 +119,8 @@ impl AppState {
             // (`UITrackingRunLoopMode`). The wake-up is a non-user event, which waits for the
             // handler to return then, and one queued wake-up stands for every signal until it is
             // delivered.
-            if !AppState::get(mtm).proxy_wake_up_queued.replace(true) {
-                handle_nonuser_event(mtm, EventWrapper::ProxyWakeUp);
+            if let Some(wake_up) = CoalescedEvent::take(&AppState::get(mtm).proxy_wake_up_queued) {
+                handle_nonuser_event(mtm, EventWrapper::ProxyWakeUp(wake_up));
             }
         }));
         GLOBAL
@@ -460,10 +461,10 @@ fn handle_wrapped_event(mtm: MainThreadMarker, event: EventWrapper) {
         EventWrapper::Window { window_id, event } => get_handler(mtm)
             .handle(|app| app.window_event(&ActiveEventLoop { mtm }, window_id, event)),
         EventWrapper::ScaleFactorChanged(event) => handle_hidpi_proxy(mtm, event),
-        EventWrapper::ProxyWakeUp => {
-            // Cleared before the handler runs: a signal performed while it does is delivered by a
+        EventWrapper::ProxyWakeUp(wake_up) => {
+            // Gone before the handler runs: a signal performed while it does is delivered by a
             // wake-up of its own.
-            AppState::get(mtm).proxy_wake_up_queued.set(false);
+            drop(wake_up);
             get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }))
         },
     }
