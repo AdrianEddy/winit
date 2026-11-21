@@ -506,8 +506,8 @@ struct WindowScale {
 }
 
 /// A surface entering an output: `window` if the surface is a window's, `output_scale` if the
-/// output is one of the monitors (an output another client of the connection bound carries no
-/// monitor data). Every enter of a monitor by a window's surface counts, whether or not the
+/// output is one of the monitors (an output another library on the same connection bound carries
+/// no monitor data). Every enter of a monitor by a window's surface counts, whether or not the
 /// default applies to it.
 fn enter_outcome(
     window: Option<WindowScale>,
@@ -694,7 +694,7 @@ mod tests {
     }
 
     /// A surface that is no window's (a cursor, a drag icon) and an output that is no monitor (one
-    /// another client of the connection bound) change nothing.
+    /// another library on the same connection bound) change nothing.
     #[test]
     fn other_surfaces_and_outputs_change_nothing() {
         let nothing = Enter { counts: false, applies_default: false };
