@@ -79,8 +79,10 @@ pub trait ActiveEventLoopExtWayland {
     /// [`None`] if the [`ActiveEventLoop`] does not use Wayland.
     ///
     /// The compositor tells a surface which outputs it is on (`wl_surface.enter` and
-    /// `wl_surface.leave`), and [`Window::current_monitor`] is the one it entered first. Wayland
-    /// reports no window position, so no [`WindowEvent::Moved`] announces that a window is on
+    /// `wl_surface.leave`), and [`Window::current_monitor`] is the first of this event loop's
+    /// monitors it entered: an output that another library on the same connection bound is not
+    /// one of them, and the count ignores its enters and leaves. Wayland reports no window
+    /// position, so no [`WindowEvent::Moved`] announces that a window is on
     /// another monitor, and a window that keeps its scale gets no
     /// [`WindowEvent::ScaleFactorChanged`] for it either: where it first lands, or when it is
     /// dragged to a monitor of the same scale. The count moves for each enter and leave of a
