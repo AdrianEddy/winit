@@ -263,13 +263,18 @@ impl Window {
         let size: Size = attributes.surface_size.unwrap_or(LogicalSize::new(800., 600.).into());
         // The compositor reports the surface's scale when it chooses to, which can be only once
         // the surface is mapped. Until then the window takes the scale of the output it is
-        // expected on: a window with a parent takes its parent's scale, a window made fullscreen
-        // on an output is on that output, and any other is on the output its requested rectangle
-        // chooses.
-        let scale_factor = parent_scale_factor.unwrap_or_else(|| match &attributes.fullscreen {
+        // expected on. A window made fullscreen on an output is on that output. A window given a
+        // parent takes its parent's scale: an application gives a window a parent to show it with
+        // that window, and the parent's scale is one the compositor reported. The compositor
+        // places such a window by its parent (the `xdg_toplevel.set_parent` below), so the
+        // parent's output is where it is expected, a guess as the rectangle's output is. Any other
+        // window is on the output its requested rectangle chooses.
+        let scale_factor = match &attributes.fullscreen {
             Some(Fullscreen::Borderless(Some(monitor))) => monitor.scale_factor(),
-            _ => initial_output_scale(&state.monitors.lock().unwrap(), attributes.position, size),
-        });
+            _ => parent_scale_factor.unwrap_or_else(|| {
+                initial_output_scale(&state.monitors.lock().unwrap(), attributes.position, size)
+            }),
+        };
         let WindowAttributesWayland { name: app_name, activation_token, prefer_csd, .. } =
             *attributes
                 .platform
