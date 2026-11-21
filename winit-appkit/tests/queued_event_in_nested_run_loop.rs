@@ -11,6 +11,10 @@
 //! This has to run on the main thread, hence `harness = false`.
 
 #[cfg(target_os = "macos")]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "a test binary without the test harness reports why it failed on stderr"
+)]
 fn main() {
     use std::time::{Duration, Instant};
 
