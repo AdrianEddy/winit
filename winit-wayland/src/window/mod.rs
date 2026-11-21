@@ -5,7 +5,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use dpi::{LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
+use dpi::{
+    LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size,
+};
 use rwh_06::RawWindowHandle;
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -15,7 +17,7 @@ use tracing::warn;
 use winit_core::cursor::Cursor;
 use winit_core::error::{CreateWindowError, NotSupportedError, RequestError};
 use winit_core::event_loop::AsyncRequestSerial;
-use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
+use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest, ImeRequestError, ResizeDirection, Theme,
     UserAttentionType, Window as CoreWindow, WindowAttributes, WindowButtons, WindowId,
@@ -53,6 +55,24 @@ pub struct Window {
     common: WindowCommon,
 }
 
+/// The scale of the output a new top-level window is expected on (`output::output_for_window`), for
+/// its requested position (the origin without one) and surface size in logical pixels: a physical
+/// position or size is taken at the first output's scale. Without outputs, 1.
+fn initial_output_scale(
+    monitors: &[output::MonitorHandle],
+    position: Option<Position>,
+    size: Size,
+) -> f64 {
+    let Some(first) = monitors.first() else { return 1.0 };
+    let scale_factor = first.scale_factor();
+    let position: LogicalPosition<i32> =
+        position.map_or(LogicalPosition::new(0, 0), |position| position.to_logical(scale_factor));
+    let size: LogicalSize<i32> = size.to_logical(scale_factor);
+    let window = output::LogicalRect::new((position.x, position.y), (size.width, size.height));
+    let outputs: Vec<_> = monitors.iter().map(output::MonitorHandle::logical_geometry).collect();
+    monitors[output::output_for_window(&outputs, window)].scale_factor()
+}
+
 impl Window {
     pub(crate) fn new(
         event_loop_window_target: &ActiveEventLoop,
@@ -63,7 +83,10 @@ impl Window {
 
         let monitors = state.monitors.clone();
 
-        let surface = state.compositor_state.create_surface(&queue_handle);
+        // sctk passes a surface's scale on only when it differs from the one it stored, so the
+        // stored one starts at 0, which no report carries ("The compositor shall emit a scale value
+        // greater than 0"): the first report always reaches the window, whatever its placeholder.
+        let surface = state.compositor_state.create_surface_with_data(&queue_handle, None, 0, ());
         let compositor = state.compositor_state.clone();
         let xdg_activation =
             state.xdg_activation.as_ref().map(|activation_state| activation_state.global().clone());
@@ -97,7 +120,15 @@ impl Window {
                 scale_factor = Some(s.lock().unwrap().scale_factor());
             }
         }
-        let scale_factor = scale_factor.unwrap_or(1.0);
+        // The compositor reports the surface's scale when it chooses to, which can be only once
+        // the surface is mapped. Until then the window takes the scale of the output it is
+        // expected on: a window with a parent takes its parent's scale, a window made fullscreen
+        // on an output is on that output, and any other is on the output its requested rectangle
+        // chooses.
+        let scale_factor = scale_factor.unwrap_or_else(|| match &attributes.fullscreen {
+            Some(Fullscreen::Borderless(Some(monitor))) => monitor.scale_factor(),
+            _ => initial_output_scale(&monitors.lock().unwrap(), attributes.position, size),
+        });
 
         let mut window_state = WindowState::new(
             event_loop_window_target,

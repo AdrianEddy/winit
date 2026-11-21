@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use foldhash::HashMap;
 use sctk::compositor::{CompositorHandler, CompositorState};
 use sctk::data_device_manager::DataDeviceManagerState;
-use sctk::output::{OutputHandler, OutputState};
+use sctk::output::{OutputData, OutputHandler, OutputState};
 use sctk::primary_selection::PrimarySelectionManagerState;
 use sctk::reexports::calloop::LoopHandle;
 use sctk::reexports::client::backend::ObjectId;
@@ -282,6 +282,17 @@ impl WinitState {
                 return;
             }
 
+            let mut window = window.lock().unwrap();
+            window.mark_scale_reported();
+            // A report of the scale the window already has changes nothing: the surface took the
+            // window's scale when it was set, the placeholder at creation included.
+            if window.scale_factor() == scale_factor {
+                return;
+            }
+            // Update the scale factor right away.
+            window.set_scale_factor(scale_factor);
+            drop(window);
+
             // The scale factor change is for the window.
             let pos = if let Some(pos) = self
                 .window_compositor_updates
@@ -293,9 +304,6 @@ impl WinitState {
                 self.window_compositor_updates.push(WindowCompositorUpdate::new(window_id));
                 self.window_compositor_updates.len() - 1
             };
-
-            // Update the scale factor right away.
-            window.lock().unwrap().set_scale_factor(scale_factor);
             self.window_compositor_updates[pos].scale_changed = true;
         } else if let Some(pointer) = self.pointer_surfaces.get(&surface.id()) {
             // Get the window, where the pointer resides right now.
@@ -486,9 +494,31 @@ impl CompositorHandler for WinitState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
-        _: &WlOutput,
+        surface: &WlSurface,
+        output: &WlOutput,
     ) {
+        // A compositor that has reported no scale for the surface prefers 1: on a `wl_surface` of
+        // version 6, "Before receiving this event the preferred buffer scale for this surface is 1"
+        // (`preferred_buffer_scale`), and `wp_fractional_scale_v1` states no other initial value.
+        // The window keeps the scale it took at creation until the surface enters an output whose
+        // scale differs from it. Below version 6 without fractional scaling, sctk has reported the
+        // entered outputs' scale before this call.
+        if self.fractional_scaling_manager.is_none() && surface.version() < 6 {
+            return;
+        }
+        let Some(output_scale) = output.data::<OutputData>().map(OutputData::scale_factor) else {
+            return;
+        };
+        let default_applies = match self.windows.get_mut().get(&super::make_wid(surface)) {
+            Some(window) => {
+                let window = window.lock().unwrap();
+                !window.scale_reported() && f64::from(output_scale) != window.scale_factor()
+            },
+            None => false,
+        };
+        if default_applies {
+            self.scale_factor_changed(surface, 1.0, false);
+        }
     }
 
     fn surface_leave(

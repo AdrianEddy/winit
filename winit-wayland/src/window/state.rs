@@ -108,6 +108,11 @@ pub struct WindowState {
     /// The scale factor of the window.
     scale_factor: f64,
 
+    /// Whether the compositor has given the surface's scale: by reporting it, or by implying the
+    /// protocol's default (`WinitState::surface_enter`). Until it has, `scale_factor` is the
+    /// placeholder taken at creation.
+    scale_reported: bool,
+
     /// Whether the window is transparent.
     transparent: bool,
 
@@ -208,7 +213,7 @@ impl WindowState {
             .as_ref()
             .map(|toplevel_icon_manager_state| toplevel_icon_manager_state.global().clone());
 
-        Self {
+        let mut window_state = Self {
             toplevel_icon: None,
             xdg_toplevel_icon_manager,
             blur: None,
@@ -237,6 +242,7 @@ impl WindowState {
             queue_handle: queue_handle.clone(),
             resizable: true,
             scale_factor,
+            scale_reported: false,
             shm: winit_state.shm.wl_shm().clone(),
             image_pool: winit_state.image_pool.clone(),
             size: initial_size.to_logical(1.),
@@ -249,7 +255,15 @@ impl WindowState {
             window,
             children: Default::default(),
             parent,
+        };
+
+        // The surface takes the window's scale before its first buffer is attached. A newly
+        // created surface has a buffer scale of 1.
+        if scale_factor != 1.0 {
+            window_state.set_scale_factor(scale_factor);
         }
+
+        window_state
     }
 
     pub(crate) fn xdg_toplevel(&self) -> Option<&xdg_toplevel::XdgToplevel> {
@@ -660,6 +674,18 @@ impl WindowState {
     #[inline]
     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
         self.seat_focus.remove(seat);
+    }
+
+    /// Whether the compositor has given the surface's scale.
+    #[inline]
+    pub fn scale_reported(&self) -> bool {
+        self.scale_reported
+    }
+
+    /// Record that the compositor has given the surface's scale.
+    #[inline]
+    pub fn mark_scale_reported(&mut self) {
+        self.scale_reported = true;
     }
 
     /// Set the scale factor for the given window.
