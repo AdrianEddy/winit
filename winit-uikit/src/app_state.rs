@@ -48,7 +48,10 @@ fn get_handler(mtm: MainThreadMarker) -> &'static EventHandler {
 
 #[derive(Debug)]
 pub(crate) enum EventWrapper {
-    Window { window_id: WindowId, event: WindowEvent },
+    Window {
+        window_id: WindowId,
+        event: WindowEvent,
+    },
     ScaleFactorChanged(ScaleFactorChanged),
     ProxyWakeUp,
 }
