@@ -342,10 +342,7 @@ impl Window {
         window_state.set_cursor(attributes.cursor);
 
         // Apply resize increments.
-        if let Some(increments) = attributes.surface_resize_increments {
-            let increments = increments.to_logical(window_state.scale_factor());
-            window_state.set_resize_increments(Some(increments));
-        }
+        window_state.set_initial_resize_increments(attributes.surface_resize_increments);
 
         // Activate the window when the token is passed.
         let xdg_activation =
