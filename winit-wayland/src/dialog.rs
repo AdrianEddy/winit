@@ -51,7 +51,9 @@ impl Dialog {
                 WindowDecorations::RequestClient
             };
 
-            let surface = state.compositor_state.create_surface(&queue_handle);
+            // As a window's: the first report always reaches the dialog (`Window::new`).
+            let surface =
+                state.compositor_state.create_surface_with_data(&queue_handle, None, 0, ());
             let dialog = match state.xdg_shell.create_dialog(
                 surface.clone(),
                 default_decorations,

@@ -114,7 +114,8 @@ impl Popup {
         xdg_positioner.set_size(size.width, size.height);
 
         let parent_surface = parent_window_state.window.xdg_surface();
-        let surface = state.compositor_state.create_surface(&queue_handle);
+        // As a window's: the first report always reaches the popup (`Window::new`).
+        let surface = state.compositor_state.create_surface_with_data(&queue_handle, None, 0, ());
         let popup = SctkPopup::from_surface(
             Some(parent_surface),
             &xdg_positioner,

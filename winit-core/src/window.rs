@@ -276,8 +276,9 @@ impl WindowAttributes {
     ///   position. There may be a small gap between this position and the window due to the
     ///   specifics of the Window Manager.
     /// - **X11:** The top left corner of the window, the window's "outer" position.
-    /// - **Wayland:** The top left corner of the window if the window type is `WindowType::Popup`
-    ///   otherwise ignored
+    /// - **Wayland:** The top left corner of the window if the window type is `WindowType::Popup`.
+    ///   For any other window it only chooses, with the surface size, the output whose scale the
+    ///   window takes until the compositor suggests one (see [`Window::scale_factor`]).
     /// - **Others:** Ignored.
     #[inline]
     pub fn with_position<P: Into<Position>>(mut self, position: P) -> Self {
@@ -764,6 +765,12 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     /// - **Wayland:** The scale factor is suggested by the compositor for each window individually
     ///   by using the wp-fractional-scale protocol if available. Falls back to integer-scale
     ///   factors otherwise.
+    ///
+    ///   Until the compositor suggests one, a window takes the scale of the output it is expected
+    ///   on: a window with a parent takes its parent's scale; a window made fullscreen on a
+    ///   monitor, that monitor's; any other window, the scale of the output its requested position
+    ///   and surface size place it on. A compositor that suggests none prefers 1, which the window
+    ///   takes when it first enters an output of another scale.
     ///
     ///   The monitor scale factor may differ from the window scale factor.
     /// - **iOS:** Scale factors are set by Apple to the value that best suits the device, and range
