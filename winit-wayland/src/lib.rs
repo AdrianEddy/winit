@@ -22,7 +22,7 @@ use std::ffi::c_void;
 use std::hash::BuildHasher;
 use std::ptr::NonNull;
 
-use dpi::{LogicalSize, PhysicalSize};
+use dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -30,6 +30,7 @@ use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
 use wayland_client::protocol::wl_shm::Format;
 use winit_core::data_transfer::DataTransferId;
 use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
+use winit_core::monitor::MonitorHandle as CoreMonitorHandle;
 use winit_core::window::{
     ActivationToken, PlatformWindowAttributes, Window as CoreWindow, WindowId,
 };
@@ -109,6 +110,35 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
     fn window_outputs_generation(&self) -> Option<u64> {
         let event_loop = self.cast_ref::<ActiveEventLoop>()?;
         Some(event_loop.state.borrow().window_outputs_generation)
+    }
+}
+
+/// Additional methods on [`MonitorHandle`] that are specific to Wayland.
+///
+/// [`MonitorHandle`]: winit_core::monitor::MonitorHandle
+pub trait MonitorHandleExtWayland {
+    /// The monitor's rectangle in the compositor's logical space, in which windows are placed and
+    /// sized: its position and size as `xdg_output` describes them, or [`None`] if the monitor is
+    /// not a Wayland output.
+    ///
+    /// [`MonitorHandleProvider::position`] is the logical position times the output's integer
+    /// scale, and the current video mode is the output's size in its own pixels. At a fractional
+    /// scale the compositor advertises that scale rounded up (a `wl_output` scale of 2 for 1.5), so
+    /// the mode divided by the monitor's [`scale_factor`] is not its logical size; this rectangle
+    /// is. Without `xdg_output`, or where its size is the mode's on a scaled output (which Mutter
+    /// sent in error), it is the `wl_output` position with the current mode's size divided by the
+    /// output's scale, rounded half away from zero.
+    ///
+    /// [`MonitorHandleProvider::position`]: winit_core::monitor::MonitorHandleProvider::position
+    /// [`scale_factor`]: winit_core::monitor::MonitorHandleProvider::scale_factor
+    fn logical_rect(&self) -> Option<(LogicalPosition<i32>, LogicalSize<i32>)>;
+}
+
+impl MonitorHandleExtWayland for CoreMonitorHandle {
+    #[inline]
+    fn logical_rect(&self) -> Option<(LogicalPosition<i32>, LogicalSize<i32>)> {
+        let rect = self.cast_ref::<output::MonitorHandle>()?.logical_geometry();
+        Some((rect.position(), rect.size()))
     }
 }
 
