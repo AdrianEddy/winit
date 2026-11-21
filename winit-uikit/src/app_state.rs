@@ -50,6 +50,7 @@ fn get_handler(mtm: MainThreadMarker) -> &'static EventHandler {
 pub(crate) enum EventWrapper {
     Window { window_id: WindowId, event: WindowEvent },
     ScaleFactorChanged(ScaleFactorChanged),
+    ProxyWakeUp,
 }
 
 #[derive(Debug)]
@@ -82,6 +83,9 @@ pub(crate) struct AppState {
     control_flow: Cell<ControlFlow>,
     waker: EventLoopWaker,
     event_loop_proxy: Arc<EventLoopProxy>,
+    /// Whether an `EventWrapper::ProxyWakeUp` waits to be delivered: one stands for every signal
+    /// performed until it is.
+    proxy_wake_up_queued: Cell<bool>,
     queued_events: Cell<Vec<EventWrapper>>,
     queued_gpu_redraws: Cell<HashSet<WindowId>>,
 }
@@ -92,6 +96,7 @@ impl fmt::Debug for AppState {
             .field("control_flow", &self.control_flow)
             .field("waker", &self.waker)
             .field("event_loop_proxy", &self.event_loop_proxy)
+            .field("proxy_wake_up_queued", &self.proxy_wake_up_queued)
             .field("queued_events", &"Cell<...>")
             .field("queued_gpu_redraws", &"Cell<...>")
             .finish_non_exhaustive()
@@ -106,7 +111,14 @@ static GLOBAL: MainThreadBound<OnceCell<AppState>> =
 impl AppState {
     pub(crate) fn setup_global(mtm: MainThreadMarker) -> bool {
         let event_loop_proxy = Arc::new(EventLoopProxy::new(mtm, move || {
-            get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }));
+            // The proxy's run loop source is scheduled in the common modes, so it is also
+            // performed while an event handler runs the run loop in a non-default mode
+            // (`UITrackingRunLoopMode`). The wake-up is a non-user event, which waits for the
+            // handler to return then, and one queued wake-up stands for every signal until it is
+            // delivered.
+            if !AppState::get(mtm).proxy_wake_up_queued.replace(true) {
+                handle_nonuser_event(mtm, EventWrapper::ProxyWakeUp);
+            }
         }));
         GLOBAL
             .get(mtm)
@@ -115,6 +127,7 @@ impl AppState {
                 control_flow: Cell::new(ControlFlow::default()),
                 waker: EventLoopWaker::new(CFRunLoop::main().unwrap()),
                 event_loop_proxy,
+                proxy_wake_up_queued: Cell::new(false),
                 queued_events: Cell::new(Vec::new()),
                 queued_gpu_redraws: Cell::new(HashSet::new()),
             })
@@ -475,6 +488,12 @@ fn handle_wrapped_event(mtm: MainThreadMarker, event: EventWrapper) {
         EventWrapper::Window { window_id, event } => get_handler(mtm)
             .handle(|app| app.window_event(&ActiveEventLoop { mtm }, window_id, event)),
         EventWrapper::ScaleFactorChanged(event) => handle_hidpi_proxy(mtm, event),
+        EventWrapper::ProxyWakeUp => {
+            // Cleared before the handler runs: a signal performed while it does is delivered by a
+            // wake-up of its own.
+            AppState::get(mtm).proxy_wake_up_queued.set(false);
+            get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }))
+        },
     }
 }
 
