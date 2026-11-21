@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::{fmt, mem};
 
 use winit_core::application::ApplicationHandler;
@@ -155,5 +155,63 @@ impl EventHandler {
                 panic!("tried to clear handler while an event is currently being handled");
             },
         }
+    }
+}
+
+/// The one queued instance of an event that several signals share, such as a wake-up: a signal
+/// performed while a token exists is covered by it, and a new token can be taken only once the last
+/// one is gone. It goes when it is delivered, or when the queue it waits in is dropped without
+/// delivering it, a handler having panicked while the queue drained and the application having
+/// caught the panic: the event can then be queued again instead of being silenced for good.
+#[derive(Debug)]
+pub struct CoalescedEvent(&'static Cell<bool>);
+
+impl CoalescedEvent {
+    /// A token for the event whose queued state is `queued`, unless one exists already.
+    pub fn take(queued: &'static Cell<bool>) -> Option<Self> {
+        (!queued.replace(true)).then(|| Self(queued))
+    }
+}
+
+impl Drop for CoalescedEvent {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::CoalescedEvent;
+
+    fn queued_state() -> &'static Cell<bool> {
+        Box::leak(Box::new(Cell::new(false)))
+    }
+
+    /// One token at a time: every signal until it goes is covered by it.
+    #[test]
+    fn a_queued_event_covers_the_signals_until_it_goes() {
+        let queued = queued_state();
+        let token = CoalescedEvent::take(queued).expect("nothing is queued yet");
+        assert!(CoalescedEvent::take(queued).is_none());
+        assert!(CoalescedEvent::take(queued).is_none());
+        drop(token);
+        assert!(CoalescedEvent::take(queued).is_some(), "delivered, the next signal queues again");
+    }
+
+    /// A queue dropped without delivering its token, while a panic unwinds out of the drain, does
+    /// not leave the event silenced.
+    #[test]
+    fn a_token_dropped_by_a_panicking_drain_lets_the_next_signal_queue() {
+        let queued = queued_state();
+        let queue = vec![CoalescedEvent::take(queued).expect("nothing is queued yet")];
+        let drained = catch_unwind(AssertUnwindSafe(move || {
+            let _undelivered = queue;
+            panic!("a handler panicked while the queue drained");
+        }));
+        assert!(drained.is_err());
+        assert!(CoalescedEvent::take(queued).is_some());
     }
 }
