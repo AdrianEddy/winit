@@ -6,9 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dpi::{LogicalPosition, LogicalSize, PhysicalSize, Size};
 use foldhash::HashSet;
-use sctk::compositor::{CompositorState, Region, SurfaceData};
+use sctk::compositor::{CompositorState, Region};
 use sctk::globals::GlobalData;
-use sctk::output::OutputData;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_shm::WlShm;
 use sctk::reexports::client::{Proxy, QueueHandle};
@@ -229,6 +228,9 @@ pub struct WindowState {
     /// Children of this window like popups, dialogs or other windows
     children: Vec<WindowId>,
 
+    /// The event loop's monitors, the only outputs `current_monitor` names.
+    monitors: Arc<Mutex<Vec<output::MonitorHandle>>>,
+
     /// Parent window if available.
     ///
     /// NOTE: This must stay the last field, so the parent is released only after this
@@ -312,6 +314,7 @@ impl WindowState {
             window,
             children: Default::default(),
             parent,
+            monitors: winit_state.monitors.clone(),
         };
 
         // The surface takes the window's scale before its first buffer is attached. A newly
@@ -936,12 +939,14 @@ impl WindowState {
         self.children.push(child);
     }
 
+    /// The first of the event loop's monitors the surface entered (`output::entered_monitors`):
+    /// not an output another library on the same connection bound, such as an embedded browser's,
+    /// which the surface enters too, nor one the compositor removed.
     pub fn current_monitor(&self) -> Option<CoreMonitorHandle> {
-        let data = self.window.wl_surface().data::<SurfaceData<()>>()?;
-        // Another library on the same connection, such as an embedded browser, may bind
-        // `wl_output`s of its own, and the surface enters those too; they carry none of our data.
-        data.outputs()
-            .find(|output| output.data::<OutputData>().is_some())
+        let monitors = self.monitors.lock().unwrap();
+        output::entered_monitors(self.window.wl_surface(), &monitors)
+            .into_iter()
+            .next()
             .map(output::MonitorHandle::new)
             .map(|monitor| CoreMonitorHandle(Arc::new(monitor)))
     }
