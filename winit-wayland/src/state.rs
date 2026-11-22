@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use foldhash::HashMap;
-use sctk::compositor::{CompositorHandler, CompositorState};
+use sctk::compositor::{CompositorHandler, CompositorState, SurfaceData};
 use sctk::data_device_manager::DataDeviceManagerState;
 use sctk::output::{OutputData, OutputHandler, OutputState};
 use sctk::primary_selection::PrimarySelectionManagerState;
@@ -29,7 +29,7 @@ use winit_core::event::{Ime, WindowEvent};
 use crate::WindowId;
 use crate::data_transfer::DataTransferState;
 use crate::event_loop::sink::EventSink;
-use crate::output::MonitorHandle;
+use crate::output::{self, MonitorHandle};
 use crate::seat::{
     PointerConstraintsState, PointerGesturesState, RelativePointerState, TextInputState,
     WinitPointerData, WinitPointerDataExt, WinitSeatState,
@@ -481,12 +481,29 @@ impl OutputHandler for WinitState {
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, removed: WlOutput) {
         {
             let mut monitors = self.monitors.lock().unwrap();
-            let removed = MonitorHandle::new(removed);
-            if let Some(pos) = monitors.iter().position(|output| output == &removed) {
+            if let Some(pos) = monitors.iter().position(|monitor| monitor.proxy == removed) {
                 monitors.remove(pos);
             }
         }
         self.monitors_changed();
+        // Each window's surface that was on the output leaves it with the output. The compositor
+        // may still send `wl_surface.leave`, but once the output is released the leave carries
+        // none of its data and is not counted, and the surface keeps the output in its list until
+        // then: count the leave here.
+        let surfaces_on_it = self
+            .windows
+            .get_mut()
+            .values()
+            .filter(|window| {
+                let surface = window.lock().unwrap().window.wl_surface().clone();
+                surface
+                    .data::<SurfaceData<()>>()
+                    .is_some_and(|data| data.outputs().any(|output| output == removed))
+            })
+            .count();
+        for _ in 0..surfaces_on_it {
+            self.window_outputs_changed();
+        }
     }
 }
 
@@ -506,9 +523,9 @@ struct WindowScale {
 }
 
 /// A surface entering an output: `window` if the surface is a window's, `output_scale` if the
-/// output is one of the monitors (an output another library on the same connection bound carries
-/// no monitor data). Every enter of a monitor by a window's surface counts, whether or not the
-/// default applies to it.
+/// output is one of the monitors (`output::is_monitor`: not an output another library on the same
+/// connection bound, nor one the compositor removed). Every enter of a monitor by a window's
+/// surface counts, whether or not the default applies to it.
 fn enter_outcome(
     window: Option<WindowScale>,
     output_scale: Option<i32>,
@@ -574,7 +591,9 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        let output_scale = output.data::<OutputData>().map(OutputData::scale_factor);
+        let output_scale = output::is_monitor(output, &self.monitors.lock().unwrap())
+            .then(|| output.data::<OutputData>().map(OutputData::scale_factor))
+            .flatten();
         let window = self.windows.get_mut().get(&super::make_wid(surface)).map(|window| {
             let window = window.lock().unwrap();
             WindowScale { reported: window.scale_reported(), scale: window.scale_factor() }
@@ -600,7 +619,7 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        let is_monitor = output.data::<OutputData>().is_some();
+        let is_monitor = output::is_monitor(output, &self.monitors.lock().unwrap());
         if is_monitor && self.windows.get_mut().contains_key(&super::make_wid(surface)) {
             self.window_outputs_changed();
         }

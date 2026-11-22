@@ -78,8 +78,11 @@ pub trait ActiveEventLoopExtWayland {
     ///
     /// The compositor tells a surface which outputs it is on (`wl_surface.enter` and
     /// `wl_surface.leave`), and [`Window::current_monitor`] is the first of this event loop's
-    /// monitors it entered: an output that another library on the same connection bound is not
-    /// one of them, and the count ignores its enters and leaves. Wayland reports no window
+    /// monitors it entered. A monitor is an output in [`ActiveEventLoop::available_monitors`]: the
+    /// proxy that another library on the same connection bound for an output is not one, nor is an
+    /// output the compositor removed, and the count ignores their enters and leaves. A monitor's
+    /// removal counts as a leave of every window's surface that was on it, whether or not the
+    /// compositor sends the leave. Wayland reports no window
     /// position, so no [`WindowEvent::Moved`] announces that a window is on
     /// another monitor, and a window that keeps its scale gets no
     /// [`WindowEvent::ScaleFactorChanged`] for it either: where it first lands, or when it is
@@ -93,6 +96,7 @@ pub trait ActiveEventLoopExtWayland {
     /// [`WindowEvent::Moved`]: winit_core::event::WindowEvent::Moved
     /// [`WindowEvent::ScaleFactorChanged`]: winit_core::event::WindowEvent::ScaleFactorChanged
     /// [`ApplicationHandler::about_to_wait`]: winit_core::application::ApplicationHandler::about_to_wait
+    /// [`ActiveEventLoop::available_monitors`]: winit_core::event_loop::ActiveEventLoop::available_monitors
     fn window_outputs_generation(&self) -> Option<u64>;
 }
 
