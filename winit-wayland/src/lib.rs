@@ -125,7 +125,7 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
 pub trait MonitorHandleExtWayland {
     /// The monitor's rectangle in the compositor's logical space, in which windows are placed and
     /// sized: its position and size as `xdg_output` describes them, or [`None`] if the monitor is
-    /// not a Wayland output.
+    /// not a Wayland output or the compositor has described no size for it.
     ///
     /// [`MonitorHandleProvider::position`] is the logical position times the output's integer
     /// scale, and the current video mode is the output's size in its own pixels. At a fractional
@@ -133,7 +133,9 @@ pub trait MonitorHandleExtWayland {
     /// the mode divided by the monitor's [`scale_factor`] is not its logical size; this rectangle
     /// is. Without `xdg_output`, or where its size is the mode's on a scaled output (which Mutter
     /// sent in error), it is the `wl_output` position with the current mode's size divided by the
-    /// output's scale, rounded half away from zero.
+    /// output's scale, rounded half away from zero. A compositor that sends an `xdg_output`
+    /// position and no size, or a `wl_output` with no current mode and no `xdg_output`, has
+    /// described no size.
     ///
     /// [`MonitorHandleProvider::position`]: winit_core::monitor::MonitorHandleProvider::position
     /// [`scale_factor`]: winit_core::monitor::MonitorHandleProvider::scale_factor
@@ -144,7 +146,8 @@ impl MonitorHandleExtWayland for CoreMonitorHandle {
     #[inline]
     fn logical_rect(&self) -> Option<(LogicalPosition<i32>, LogicalSize<i32>)> {
         let rect = self.cast_ref::<output::MonitorHandle>()?.logical_geometry();
-        Some((rect.position(), rect.size()))
+        let size = rect.size();
+        (size.width > 0 && size.height > 0).then(|| (rect.position(), size))
     }
 }
 
