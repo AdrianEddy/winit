@@ -410,6 +410,61 @@ impl WinitState {
     fn monitors_changed(&mut self) {
         self.monitors_generation += 1;
         self.dispatched_events = true;
+        // An output listed, re-described or removed can change the oldest monitor a window's
+        // surface is on, or that monitor's scale.
+        for window in self.windows.get_mut().values() {
+            window.lock().unwrap().mark_scale_default_due();
+        }
+    }
+
+    /// A surface entered or left `output`: if the surface is a window's and the output one of the
+    /// monitors, count it, and have the protocol's default scale judged again for the window at
+    /// the turn's end (`Self::apply_scale_defaults`).
+    fn window_surface_on_monitors_changed(&mut self, surface: &WlSurface, output: &WlOutput) {
+        if !output::is_monitor(output, &self.monitors.lock().unwrap()) {
+            return;
+        }
+        let Some(window) = self.windows.get_mut().get(&super::make_wid(surface)) else { return };
+        window.lock().unwrap().mark_scale_default_due();
+        self.window_outputs_changed();
+    }
+
+    /// Give each window whose monitors changed since the last call, and whose scale the
+    /// compositor has not given, the protocol's default scale where it applies
+    /// (`scale_default_applies`), judged against the oldest monitor its surface is on now.
+    ///
+    /// The event loop calls this once a turn, before it delivers the turn's compositor updates: a
+    /// report read in the same turn as the enters wins, with no default delivered before it, and
+    /// a window that entered several monitors is judged once, by the one it entered first.
+    pub fn apply_scale_defaults(&mut self) {
+        let monitors = self.monitors.lock().unwrap().clone();
+        let fractional_scaling = self.fractional_scaling_manager.is_some();
+        let defaulted: Vec<WlSurface> = self
+            .windows
+            .get_mut()
+            .values()
+            .filter_map(|window| {
+                let mut window = window.lock().unwrap();
+                if !window.take_scale_default_due() {
+                    return None;
+                }
+                let surface = window.window.wl_surface().clone();
+                let oldest_monitor_scale = output::entered_monitors(&surface, &monitors)
+                    .first()
+                    .and_then(|output| output.data::<OutputData>().map(OutputData::scale_factor));
+                scale_default_applies(
+                    fractional_scaling,
+                    surface.version(),
+                    window.scale_reported(),
+                    window.scale_factor(),
+                    oldest_monitor_scale,
+                )
+                .then_some(surface)
+            })
+            .collect();
+        for surface in defaulted {
+            self.scale_factor_changed(&surface, 1.0, false);
+        }
     }
 
     /// Count a window's surface entering or leaving a monitor, and have the event loop run
@@ -620,76 +675,39 @@ impl OutputHandler for WinitState {
                     .is_some_and(|data| data.outputs().any(|output| output == removed))
             })
             .count();
+        // `monitors_changed` above has every window's default judged again.
         for _ in 0..surfaces_on_it {
             self.window_outputs_changed();
         }
     }
 }
 
-/// What a surface's enter of an output changes: whether it counts as a window's surface entering
-/// one of the monitors, and whether the window takes the protocol's default scale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Enter {
-    counts: bool,
-    applies_default: bool,
-}
-
-/// The surface's window, if it is one: whether its scale has been reported, and the scale.
-#[derive(Clone, Copy, Debug)]
-struct WindowScale {
-    reported: bool,
-    scale: f64,
-}
-
-/// A surface entering an output: `window` if the surface is a window's, `output_scale` if the
-/// output is one of the monitors (`output::is_monitor`: not an output another library on the same
-/// connection bound, nor one the compositor removed). Every enter of a monitor by a window's
-/// surface counts, whether or not the default applies to it.
-fn enter_outcome(
-    window: Option<WindowScale>,
-    output_scale: Option<i32>,
-    fractional_scaling: bool,
-    surface_version: u32,
-) -> Enter {
-    match (window, output_scale) {
-        (Some(window), Some(output_scale)) => Enter {
-            counts: true,
-            applies_default: enter_default_applies(
-                fractional_scaling,
-                surface_version,
-                window.reported,
-                window.scale,
-                output_scale,
-            ),
-        },
-        _ => Enter { counts: false, applies_default: false },
-    }
-}
-
-/// Whether a window's surface, entering an output whose integer scale is `output_scale`, takes the
-/// scale the protocol prefers before any report: 1.
+/// Whether a window takes the scale the protocol prefers before any report, 1, given the integer
+/// scale of the oldest monitor its surface is on, `oldest_monitor_scale` (`None` on none).
 ///
 /// A compositor that has reported no scale for the surface prefers 1: on a `wl_surface` of version
 /// 6, "Before receiving this event the preferred buffer scale for this surface is 1"
 /// (`preferred_buffer_scale`), and `wp_fractional_scale_v1` states no other initial value. The
-/// window keeps the scale it took at creation until its surface enters an output whose scale
-/// differs from it. Below version 6 without fractional scaling, sctk has reported the entered
-/// outputs' scale before the surface's enter.
+/// window keeps the scale it took at creation while the oldest monitor its surface entered has
+/// that scale, as a toolkit that scales an unreported surface by its oldest entered screen does.
+/// Below version 6 without fractional scaling, sctk has reported the entered outputs' scale before
+/// the surface's enter.
 ///
 /// A scale with a fraction never came from an output: a window or popup takes it from its parent,
 /// whose compositor reported it. That compositor reports, so its report for this surface is the
 /// one to wait for, and comparing a fraction with an integer output scale would apply 1 before it.
-fn enter_default_applies(
+fn scale_default_applies(
     fractional_scaling: bool,
     surface_version: u32,
     scale_reported: bool,
     window_scale: f64,
-    output_scale: i32,
+    oldest_monitor_scale: Option<i32>,
 ) -> bool {
     if !fractional_scaling && surface_version < 6 {
         return false;
     }
-    !scale_reported && window_scale.fract() == 0.0 && f64::from(output_scale) != window_scale
+    let Some(oldest_monitor_scale) = oldest_monitor_scale else { return false };
+    !scale_reported && window_scale.fract() == 0.0 && f64::from(oldest_monitor_scale) != window_scale
 }
 
 impl CompositorHandler for WinitState {
@@ -710,25 +728,7 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        let output_scale = output::is_monitor(output, &self.monitors.lock().unwrap())
-            .then(|| output.data::<OutputData>().map(OutputData::scale_factor))
-            .flatten();
-        let window = self.windows.get_mut().get(&super::make_wid(surface)).map(|window| {
-            let window = window.lock().unwrap();
-            WindowScale { reported: window.scale_reported(), scale: window.scale_factor() }
-        });
-        let enter = enter_outcome(
-            window,
-            output_scale,
-            self.fractional_scaling_manager.is_some(),
-            surface.version(),
-        );
-        if enter.counts {
-            self.window_outputs_changed();
-        }
-        if enter.applies_default {
-            self.scale_factor_changed(surface, 1.0, false);
-        }
+        self.window_surface_on_monitors_changed(surface, output);
     }
 
     fn surface_leave(
@@ -738,10 +738,7 @@ impl CompositorHandler for WinitState {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        let is_monitor = output::is_monitor(output, &self.monitors.lock().unwrap());
-        if is_monitor && self.windows.get_mut().contains_key(&super::make_wid(surface)) {
-            self.window_outputs_changed();
-        }
+        self.window_surface_on_monitors_changed(surface, output);
     }
 
     fn scale_factor_changed(
@@ -812,58 +809,41 @@ sctk::delegate_registry!(WinitState);
 
 #[cfg(test)]
 mod tests {
-    use super::{Enter, WindowScale, enter_default_applies, enter_outcome};
-
-    const UNREPORTED_2: WindowScale = WindowScale { reported: false, scale: 2.0 };
-
-    /// A window's surface entering a monitor counts, also where no default can apply (below
-    /// version 6 without fractional scaling, a reported scale, the output's own scale).
-    #[test]
-    fn every_enter_of_a_monitor_by_a_window_counts() {
-        let count_only = Enter { counts: true, applies_default: false };
-        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(1), false, 5), count_only);
-        let reported = WindowScale { reported: true, scale: 2.0 };
-        assert_eq!(enter_outcome(Some(reported), Some(1), true, 6), count_only);
-        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(2), true, 6), count_only);
-        assert_eq!(enter_outcome(Some(UNREPORTED_2), Some(1), true, 6), Enter {
-            counts: true,
-            applies_default: true
-        });
-    }
-
-    /// A surface that is no window's (a cursor, a drag icon) and an output that is no monitor (one
-    /// another library on the same connection bound) change nothing.
-    #[test]
-    fn other_surfaces_and_outputs_change_nothing() {
-        let nothing = Enter { counts: false, applies_default: false };
-        assert_eq!(enter_outcome(None, Some(1), true, 6), nothing);
-        assert_eq!(enter_outcome(Some(UNREPORTED_2), None, true, 6), nothing);
-    }
+    use super::scale_default_applies;
 
     /// Below version 6 without fractional scaling the entered outputs' scale is reported by sctk,
     /// so there is no default to apply.
     #[test]
     fn the_default_needs_version_6_or_fractional_scaling() {
-        assert!(!enter_default_applies(false, 5, false, 2.0, 1));
-        assert!(enter_default_applies(false, 6, false, 2.0, 1));
-        assert!(enter_default_applies(true, 5, false, 2.0, 1));
+        assert!(!scale_default_applies(false, 5, false, 2.0, Some(1)));
+        assert!(scale_default_applies(false, 6, false, 2.0, Some(1)));
+        assert!(scale_default_applies(true, 5, false, 2.0, Some(1)));
     }
 
-    /// An unreported window takes 1 only on an output of another scale, and never once reported.
+    /// An unreported window takes 1 only where the oldest monitor its surface is on has another
+    /// scale, and never once reported.
     #[test]
-    fn the_default_applies_only_to_an_unreported_scale_another_output_has_not() {
-        assert!(enter_default_applies(true, 6, false, 2.0, 1));
-        assert!(!enter_default_applies(true, 6, false, 2.0, 2), "the output's own scale");
-        assert!(!enter_default_applies(true, 6, true, 2.0, 1), "a reported scale");
-        assert!(enter_default_applies(true, 6, false, 1.0, 2));
+    fn the_default_applies_only_to_an_unreported_scale_the_oldest_monitor_has_not() {
+        assert!(scale_default_applies(true, 6, false, 2.0, Some(1)));
+        assert!(!scale_default_applies(true, 6, false, 2.0, Some(2)), "the monitor's own scale");
+        assert!(!scale_default_applies(true, 6, true, 2.0, Some(1)), "a reported scale");
+        assert!(scale_default_applies(true, 6, false, 1.0, Some(2)));
+    }
+
+    /// On no monitor (before the first enter, or after the surface left every monitor) there is
+    /// nothing to judge the placeholder against: it stays.
+    #[test]
+    fn on_no_monitor_the_placeholder_stays() {
+        assert!(!scale_default_applies(true, 6, false, 2.0, None));
+        assert!(!scale_default_applies(true, 6, false, 1.0, None));
     }
 
     /// A popup or child window at its parent's fractional scale waits for its own report: the
-    /// fraction never equals an output's integer scale, and 1 there would be a step 1.5 → 1 → 1.5.
+    /// fraction never equals a monitor's integer scale, and 1 there would be a step 1.5 → 1 → 1.5.
     #[test]
     fn a_fractional_scale_from_a_parent_waits_for_the_report() {
-        assert!(!enter_default_applies(true, 6, false, 1.5, 2));
-        assert!(!enter_default_applies(true, 6, false, 1.5, 1));
-        assert!(!enter_default_applies(true, 6, false, 1.25, 1));
+        assert!(!scale_default_applies(true, 6, false, 1.5, Some(2)));
+        assert!(!scale_default_applies(true, 6, false, 1.5, Some(1)));
+        assert!(!scale_default_applies(true, 6, false, 1.25, Some(1)));
     }
 }

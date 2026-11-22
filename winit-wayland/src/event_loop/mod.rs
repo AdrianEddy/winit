@@ -345,6 +345,10 @@ impl EventLoop {
             app.window_event(&self.active_event_loop, window_id, WindowEvent::Destroyed);
         }
 
+        // The protocol's default scale for the windows whose monitors changed, before the
+        // compositor updates are drained: a report read in the same turn wins.
+        self.with_state(|state| state.apply_scale_defaults());
+
         // Drain the pending compositor updates.
         self.with_state(|state| compositor_updates.append(&mut state.window_compositor_updates));
 
