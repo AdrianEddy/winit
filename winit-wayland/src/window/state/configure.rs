@@ -167,12 +167,10 @@ impl WindowState {
                     new_size.height.saturating_sub(self.min_surface_size.height),
                 );
 
-                // An increment smaller than a logical pixel is 0 once converted: it snaps
-                // nothing, as a step of one pixel would.
-                let (step_width, step_height) = (increments.width.max(1), increments.height.max(1));
-                let width = self.min_surface_size.width + (delta_width / step_width) * step_width;
-                let height =
-                    self.min_surface_size.height + (delta_height / step_height) * step_height;
+                let width = self.min_surface_size.width
+                    + (delta_width / increments.width) * increments.width;
+                let height = self.min_surface_size.height
+                    + (delta_height / increments.height) * increments.height;
 
                 new_size = (width, height).into();
             }

@@ -598,9 +598,13 @@ impl WindowState {
         self.scale_factor
     }
 
-    /// Set the resize increments of the window.
+    /// Set the resize increments of the window, at least one logical pixel on each axis. An
+    /// increment smaller than a logical pixel converts to 0, and a configured size is snapped by
+    /// dividing by the increment: a step of one pixel snaps nothing, which is what a step smaller
+    /// than a pixel means.
     pub fn set_resize_increments(&mut self, increments: Option<LogicalSize<u32>>) {
-        self.resize_increments = increments;
+        self.resize_increments = increments
+            .map(|increments| LogicalSize::new(increments.width.max(1), increments.height.max(1)));
         // NOTE: We don't update the window size here, because it will be done on the next resize
         // or configure event.
     }
