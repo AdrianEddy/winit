@@ -3,9 +3,11 @@ use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 use dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use sctk::compositor::SurfaceData;
 use sctk::output::{Mode, OutputData};
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::protocol::wl_output::WlOutput;
+use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use winit_core::monitor::{MonitorHandleProvider as CoreMonitorHandle, VideoMode};
 
 #[derive(Clone, Debug)]
@@ -95,6 +97,27 @@ impl PartialEq for MonitorHandle {
 }
 
 impl Eq for MonitorHandle {}
+
+/// Whether `output` is one of `monitors`, the outputs the event loop bound and has described.
+///
+/// The proxies are compared, not the monitors' ids: an output another library on the same
+/// connection bound is a different proxy for the same output, and one the compositor removed is
+/// no longer listed, whatever data its proxy still carries.
+pub(crate) fn is_monitor(output: &WlOutput, monitors: &[MonitorHandle]) -> bool {
+    monitors.iter().any(|monitor| monitor.proxy == *output)
+}
+
+/// The monitors a surface is on, in the order it entered them, oldest first: the outputs the
+/// compositor said it entered (`wl_surface.enter`) and has not said it left, that are still among
+/// `monitors` ([`is_monitor`]).
+///
+/// A surface enters an output once per `wl_output` the client bound for it, another library's
+/// included, and keeps an output the compositor removed until a `wl_surface.leave` that may never
+/// come once the output is released.
+pub(crate) fn entered_monitors(surface: &WlSurface, monitors: &[MonitorHandle]) -> Vec<WlOutput> {
+    let Some(data) = surface.data::<SurfaceData<()>>() else { return Vec::new() };
+    data.outputs().filter(|output| is_monitor(output, monitors)).collect()
+}
 
 /// Convert the wayland's [`Mode`] to winit's [`VideoMode`].
 fn wayland_mode_to_core_mode(mode: Mode) -> VideoMode {
