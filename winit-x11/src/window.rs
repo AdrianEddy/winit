@@ -370,7 +370,8 @@ pub struct SharedState {
     pub(crate) fullscreen: Option<Fullscreen>,
     // Set when application calls `set_fullscreen` when window is not visible
     pub(crate) desired_fullscreen: Option<Option<Fullscreen>>,
-    // Used to restore position after exiting fullscreen
+    // Used to restore position after exiting fullscreen: the window's position on entering it, as
+    // a configure request names it (`UnownedWindow::position_for_request`)
     pub restore_position: Option<(i32, i32)>,
     // Used to restore video mode after exiting fullscreen
     pub desktop_video_mode: Option<(randr::Crtc, randr::Mode)>,
@@ -893,12 +894,6 @@ impl UnownedWindow {
                 {
                     flusher.ignore_error()
                 }
-
-                if let Some(PhysicalPosition { x, y }) = position {
-                    let shared_state = window.shared_state.get_mut().unwrap();
-
-                    shared_state.restore_position = Some((x, y));
-                }
             }
 
             leap!(window.set_window_level_inner(window_attrs.window_level)).ignore_error();
@@ -1090,9 +1085,11 @@ impl UnownedWindow {
             None => {
                 let flusher = self.set_fullscreen_hint(false);
                 let mut shared_state_lock = self.shared_state_lock();
-                if let Some(position) = shared_state_lock.restore_position.take() {
+                if let Some((x, y)) = shared_state_lock.restore_position.take() {
                     drop(shared_state_lock);
-                    self.set_position_inner(position.0, position.1)
+                    // As saved, with no frame extents added: those cached now are the fullscreen
+                    // window's, not the frame it gets back.
+                    self.request_position(x, y)
                         .expect_then_ignore_error("Failed to restore window position");
                 }
                 flusher.map(Some)
@@ -1151,7 +1148,7 @@ impl UnownedWindow {
                         .expect("failed to set video mode");
                 }
 
-                let window_position = self.outer_position_physical();
+                let window_position = self.position_for_request();
                 self.shared_state_lock().restore_position = Some(window_position);
                 let monitor_origin: (i32, i32) = monitor.position;
                 self.set_position_inner(monitor_origin.0, monitor_origin.1)
@@ -1560,16 +1557,42 @@ impl UnownedWindow {
         }
     }
 
+    /// Whether the window manager reads a configure request's position as the client window's
+    /// own top-left rather than the frame's: where the window asked for `StaticGravity`, as ICCCM
+    /// interprets a client's configure request by its gravity (sections 4.1.5 and 4.1.2.3), and on
+    /// a few WMs that read it so regardless.
+    fn requests_name_the_client(&self) -> bool {
+        self.static_gravity || util::wm_name_is_one_of(&["Enlightenment", "FVWM"])
+    }
+
+    /// Where the window is, in the coordinates a configure request names
+    /// (`Self::request_position`): the client window's top-left where requests name the client,
+    /// else the frame's.
+    fn position_for_request(&self) -> (i32, i32) {
+        if self.requests_name_the_client() {
+            self.inner_position_physical()
+        } else {
+            self.outer_position_physical()
+        }
+    }
+
+    /// Ask the window manager to move the window to `(x, y)`, as its configure requests name a
+    /// position (`Self::requests_name_the_client`).
+    fn request_position(&self, x: i32, y: i32) -> Result<VoidCookie<'_>, X11Error> {
+        self.xconn
+            .xcb_connection()
+            .configure_window(self.xwindow, &xproto::ConfigureWindowAux::new().x(x).y(y))
+            .map_err(Into::into)
+    }
+
     pub(crate) fn set_position_inner(
         &self,
         mut x: i32,
         mut y: i32,
     ) -> Result<VoidCookie<'_>, X11Error> {
-        // The position names the frame's top-left. A request names the client window's own
-        // top-left where the window asked for `StaticGravity`, as ICCCM interprets a client's
-        // configure request by its gravity (sections 4.1.5 and 4.1.2.3), and on a few WMs that
-        // read it so regardless: move it by the frame's extents there.
-        if self.static_gravity || util::wm_name_is_one_of(&["Enlightenment", "FVWM"]) {
+        // The position names the frame's top-left: where requests name the client window's, move
+        // it by the frame's extents.
+        if self.requests_name_the_client() {
             let extents = self.shared_state_lock().frame_extents.clone();
             if let Some(extents) = extents {
                 x += cast_dimension_to_hint(extents.frame_extents.left);
@@ -1580,10 +1603,7 @@ impl UnownedWindow {
             }
         }
 
-        self.xconn
-            .xcb_connection()
-            .configure_window(self.xwindow, &xproto::ConfigureWindowAux::new().x(x).y(y))
-            .map_err(Into::into)
+        self.request_position(x, y)
     }
 
     pub(crate) fn set_position_physical(&self, x: i32, y: i32) {
