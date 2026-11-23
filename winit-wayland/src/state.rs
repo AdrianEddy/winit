@@ -391,6 +391,28 @@ impl WinitState {
         self.dispatched_events = true;
     }
 
+    /// Count, for every window whose surface is on `output`, the monitor it gains or loses as
+    /// `output` is listed or removed: the compositor's `enter` and `leave` count only while the
+    /// output is listed (`Self::window_surface_on_monitors_changed`), so a surface that entered
+    /// the output before it was listed gains it as a monitor at the listing, and one still on it
+    /// loses it at the removal. Called once the monitors guard is dropped.
+    fn window_outputs_changed_for(&mut self, output: &WlOutput) {
+        let surfaces_on_it = self
+            .windows
+            .get_mut()
+            .values()
+            .filter(|window| {
+                let surface = window.lock().unwrap().window.wl_surface().clone();
+                surface
+                    .data::<SurfaceData<()>>()
+                    .is_some_and(|data| data.outputs().any(|entered| entered == *output))
+            })
+            .count();
+        for _ in 0..surfaces_on_it {
+            self.window_outputs_changed();
+        }
+    }
+
     pub fn queue_close(updates: &mut Vec<WindowCompositorUpdate>, window_id: WindowId) {
         let pos = if let Some(pos) = updates.iter().position(|update| update.window_id == window_id)
         {
@@ -516,49 +538,47 @@ impl OutputHandler for WinitState {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.lock().unwrap().push(MonitorHandle::new(output));
+        self.monitors.lock().unwrap().push(MonitorHandle::new(output.clone()));
         self.monitors_changed();
+        // A surface may have entered the output before its description was done.
+        self.window_outputs_changed_for(&output);
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
-        {
+        let listed_now = {
             let mut monitors = self.monitors.lock().unwrap();
-            let updated = MonitorHandle::new(updated);
-            if let Some(pos) = monitors.iter().position(|output| output == &updated) {
-                monitors[pos] = updated
+            let monitor = MonitorHandle::new(updated.clone());
+            if let Some(pos) = monitors.iter().position(|output| output == &monitor) {
+                monitors[pos] = monitor;
+                false
             } else {
-                monitors.push(updated)
+                monitors.push(monitor);
+                true
             }
-        }
+        };
         self.monitors_changed();
+        if listed_now {
+            self.window_outputs_changed_for(&updated);
+        }
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, removed: WlOutput) {
-        {
+        let was_listed = {
             let mut monitors = self.monitors.lock().unwrap();
-            if let Some(pos) = monitors.iter().position(|monitor| monitor.proxy == removed) {
+            let pos = monitors.iter().position(|monitor| monitor.proxy == removed);
+            if let Some(pos) = pos {
                 monitors.remove(pos);
             }
-        }
+            pos.is_some()
+        };
         self.monitors_changed();
         // Each window's surface that was on the output leaves it with the output. The compositor
         // may still send `wl_surface.leave`, but once the output is released the leave carries
         // none of its data and is not counted, and the surface keeps the output in its list until
-        // then: count the leave here.
-        let surfaces_on_it = self
-            .windows
-            .get_mut()
-            .values()
-            .filter(|window| {
-                let surface = window.lock().unwrap().window.wl_surface().clone();
-                surface
-                    .data::<SurfaceData<()>>()
-                    .is_some_and(|data| data.outputs().any(|output| output == removed))
-            })
-            .count();
+        // then: count the leave here, for a monitor; an output never listed was none.
         // `monitors_changed` above has every window's default judged again.
-        for _ in 0..surfaces_on_it {
-            self.window_outputs_changed();
+        if was_listed {
+            self.window_outputs_changed_for(&removed);
         }
     }
 }
