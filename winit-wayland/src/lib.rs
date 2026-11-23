@@ -83,8 +83,10 @@ pub trait ActiveEventLoopExtWayland {
     /// monitors it entered. A monitor is an output in [`ActiveEventLoop::available_monitors`]: the
     /// proxy that another library on the same connection bound for an output is not one, nor is an
     /// output the compositor removed, and the count ignores their enters and leaves. A monitor's
-    /// removal counts as a leave of every window's surface that was on it, whether or not the
-    /// compositor sends the leave. Wayland reports no window
+    /// listing counts as an enter of every window's surface already on the output (the
+    /// compositor may send the enter before the output's description is done), and its removal
+    /// as a leave of every window's surface that was on it, whether or not the compositor sends
+    /// the leave. Wayland reports no window
     /// position, so no [`WindowEvent::Moved`] announces that a window is on
     /// another monitor, and a window that keeps its scale gets no
     /// [`WindowEvent::ScaleFactorChanged`] for it either: where it first lands, or when it is
