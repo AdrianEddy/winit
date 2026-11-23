@@ -237,10 +237,23 @@ impl WindowAttributesX11 {
     /// (EWMH's `_NET_REQUEST_FRAME_EXTENTS`).
     ///
     /// [`Window::set_outer_position`](winit_core::window::Window::set_outer_position) keeps naming
-    /// the frame's top-left: it moves the client window by the frame's extents, as ICCCM
-    /// interprets a client's later configure requests by the same gravity (section 4.1.5).
-    /// [`Window::outer_position`](winit_core::window::Window::outer_position) and
-    /// [`WindowEvent::Moved`](winit_core::event::WindowEvent::Moved) are unchanged.
+    /// the frame's top-left as far as winit knows the frame. ICCCM interprets a client's later
+    /// configure requests by the same gravity (section 4.1.5), so it asks for the client window at
+    /// the position plus the frame's extents as winit last read them (`_NET_FRAME_EXTENTS`, or a
+    /// heuristic where the window manager sets none). Where those are not the frame the window
+    /// has, the frame lands off the position by the difference, and where they read zero the
+    /// position names the client window's top-left:
+    /// - before the window manager has framed the window, as it sets no extents until then;
+    /// - right after the window's decorations, maximized or fullscreen state change, where winit
+    ///   reads the extents again before the window manager has answered;
+    /// - where winit's heuristic zeroes the extents the window manager reports, for a window it
+    ///   finds not nested in a frame (rust-windowing/winit#4445).
+    ///
+    /// [`Window::outer_position`](winit_core::window::Window::outer_position),
+    /// [`Window::surface_position`](winit_core::window::Window::surface_position) and
+    /// [`WindowEvent::Moved`](winit_core::event::WindowEvent::Moved) read the same extents, so with
+    /// no event processed between the two calls, a position computed as the client window's less
+    /// `surface_position` asks for exactly that client window position, whatever the extents.
     pub fn with_static_gravity(mut self, static_gravity: bool) -> Self {
         self.static_gravity = static_gravity;
         self
