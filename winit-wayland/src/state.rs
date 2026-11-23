@@ -423,6 +423,29 @@ impl WinitState {
         }
     }
 
+    /// `output`'s description is done: sctk's `new_output` the first time, its `update_output`
+    /// after, and also the first time where the output's `xdg_output` description is done before
+    /// its `wl_output` one. List the output as a monitor, or replace its listed entry, the same
+    /// proxy's. A surface may have entered the output before it was listed: count that enter at
+    /// the listing.
+    fn output_described(&mut self, output: WlOutput) {
+        let listed_now = {
+            let mut monitors = self.monitors.lock().unwrap();
+            let monitor = MonitorHandle::new(output.clone());
+            if let Some(pos) = monitors.iter().position(|listed| listed.proxy == output) {
+                monitors[pos] = monitor;
+                false
+            } else {
+                monitors.push(monitor);
+                true
+            }
+        };
+        self.monitors_changed();
+        if listed_now {
+            self.window_outputs_changed_for(&output);
+        }
+    }
+
     pub fn queue_close(updates: &mut Vec<WindowCompositorUpdate>, window_id: WindowId) {
         let pos = if let Some(pos) = updates.iter().position(|update| update.window_id == window_id)
         {
@@ -548,28 +571,11 @@ impl OutputHandler for WinitState {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.lock().unwrap().push(MonitorHandle::new(output.clone()));
-        self.monitors_changed();
-        // A surface may have entered the output before its description was done.
-        self.window_outputs_changed_for(&output);
+        self.output_described(output);
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
-        let listed_now = {
-            let mut monitors = self.monitors.lock().unwrap();
-            let monitor = MonitorHandle::new(updated.clone());
-            if let Some(pos) = monitors.iter().position(|output| output == &monitor) {
-                monitors[pos] = monitor;
-                false
-            } else {
-                monitors.push(monitor);
-                true
-            }
-        };
-        self.monitors_changed();
-        if listed_now {
-            self.window_outputs_changed_for(&updated);
-        }
+        self.output_described(updated);
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, removed: WlOutput) {
@@ -581,13 +587,14 @@ impl OutputHandler for WinitState {
             }
             pos.is_some()
         };
-        self.monitors_changed();
-        // Each window's surface that was on the output leaves it with the output. The compositor
-        // may still send `wl_surface.leave`, but once the output is released the leave carries
-        // none of its data and is not counted, and the surface keeps the output in its list until
-        // then: count the leave here, for a monitor; an output never listed was none.
-        // `monitors_changed` above has every window's default judged again.
+        // An output never listed was no monitor: the lists and every window's default stand.
         if was_listed {
+            self.monitors_changed();
+            // Each window's surface that was on the output leaves it with the output. The
+            // compositor may still send `wl_surface.leave`, but once the output is released the
+            // leave carries none of its data and is not counted, and the surface keeps the output
+            // in its list until then: count the leave here. `monitors_changed` above has every
+            // window's default judged again.
             self.window_outputs_changed_for(&removed);
         }
     }
