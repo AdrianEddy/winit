@@ -97,6 +97,9 @@ pub struct WinitState {
     /// The number of times so far a window's surface entered or left one of `monitors`.
     pub window_outputs_generation: u64,
 
+    /// A window was marked for `Self::apply_scale_defaults` since its last run.
+    scale_defaults_due: bool,
+
     /// Sink to accumulate window events from the compositor, which is latter dispatched in
     /// event loop run.
     pub events_sink: EventSink,
@@ -258,6 +261,7 @@ impl WinitState {
             monitors: Arc::new(Mutex::new(monitors)),
             monitors_generation: 0,
             window_outputs_generation: 0,
+            scale_defaults_due: false,
             events_sink: EventSink::new(),
             loop_handle,
             // Make it true by default.
@@ -415,6 +419,7 @@ impl WinitState {
         for window in self.windows.get_mut().values() {
             window.lock().unwrap().mark_scale_default_due();
         }
+        self.scale_defaults_due = true;
     }
 
     /// A surface entered or left `output`: if the surface is a window's and the output one of the
@@ -426,6 +431,7 @@ impl WinitState {
         }
         let Some(window) = self.windows.get_mut().get(&super::make_wid(surface)) else { return };
         window.lock().unwrap().mark_scale_default_due();
+        self.scale_defaults_due = true;
         self.window_outputs_changed();
     }
 
@@ -435,8 +441,12 @@ impl WinitState {
     ///
     /// The event loop calls this once a turn, before it delivers the turn's compositor updates: a
     /// report read in the same turn as the enters wins, with no default delivered before it, and
-    /// a window that entered several monitors is judged once, by the one it entered first.
+    /// a window that entered several monitors is judged once, by the one it entered first. A turn
+    /// that marked no window returns at once.
     pub fn apply_scale_defaults(&mut self) {
+        if !std::mem::take(&mut self.scale_defaults_due) {
+            return;
+        }
         let monitors = self.monitors.lock().unwrap().clone();
         let fractional_scaling = self.fractional_scaling_manager.is_some();
         let defaulted: Vec<WlSurface> = self
