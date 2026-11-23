@@ -250,7 +250,9 @@ impl WindowAttributes {
     /// - **Windows:** The top left corner position of the window title bar, the window's "outer"
     ///   position. There may be a small gap between this position and the window due to the
     ///   specifics of the Window Manager.
-    /// - **X11:** The top left corner of the window, the window's "outer" position.
+    /// - **X11:** The top left corner of the window, the window's "outer" position; with
+    ///   `WindowAttributesX11::with_static_gravity`, the top left corner of the window's surface,
+    ///   which the window manager keeps there with the frame around it.
     /// - **Wayland:** The top left corner of the window if the window type is `WindowType::Popup`.
     ///   For any other window it only chooses, with the surface size, the output whose scale the
     ///   window takes until the compositor suggests one (see [`Window::scale_factor`]).

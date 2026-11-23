@@ -438,6 +438,8 @@ pub struct UnownedWindow {
     #[allow(dead_code)]
     screen_id: i32, // never changes
     sync_counter_id: Option<NonZeroU32>, // never changes
+    /// The window asked for `StaticGravity` (`WindowAttributesX11::with_static_gravity`).
+    static_gravity: bool, // never changes
     selected_cursor: Mutex<SelectedCursor>,
     cursor_grabbed_mode: Mutex<CursorGrabMode>,
     #[allow(clippy::mutex_atomic)]
@@ -665,6 +667,7 @@ impl UnownedWindow {
             root,
             screen_id,
             sync_counter_id: None,
+            static_gravity: x11_attributes.static_gravity,
             selected_cursor: Default::default(),
             cursor_grabbed_mode: Mutex::new(CursorGrabMode::None),
             cursor_visible: Mutex::new(true),
@@ -778,7 +781,7 @@ impl UnownedWindow {
                     .base_size
                     .map(|size| cast_size_to_hint(size, scale_factor)),
                 aspect: None,
-                win_gravity: None,
+                win_gravity: window.static_gravity.then_some(xproto::Gravity::STATIC),
             };
             leap!(
                 leap!(normal_hints.set(
@@ -1561,9 +1564,11 @@ impl UnownedWindow {
         mut x: i32,
         mut y: i32,
     ) -> Result<VoidCookie<'_>, X11Error> {
-        // There are a few WMs that set client area position rather than window position, so
-        // we'll translate for consistency.
-        if util::wm_name_is_one_of(&["Enlightenment", "FVWM"]) {
+        // The position names the frame's top-left. A request names the client window's own
+        // top-left where the window asked for `StaticGravity`, as ICCCM interprets a client's
+        // configure request by its gravity (sections 4.1.5 and 4.1.2.3), and on a few WMs that
+        // read it so regardless: move it by the frame's extents there.
+        if self.static_gravity || util::wm_name_is_one_of(&["Enlightenment", "FVWM"]) {
             let extents = self.shared_state_lock().frame_extents.clone();
             if let Some(extents) = extents {
                 x += cast_dimension_to_hint(extents.frame_extents.left);
