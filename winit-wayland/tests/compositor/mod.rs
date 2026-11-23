@@ -1,0 +1,753 @@
+//! A compositor the tests script, in the test's own process: no display server is needed, and a
+//! test decides the order of every event its client reads, the orders no compositor at hand sends
+//! included.
+//!
+//! The client under test blocks in round trips of its own (its event loop's creation and its
+//! windows'), so a thread of its own serves it. A test scripts that thread with
+//! [`Session::script`]: the script's events go out in one flush, so the client reads them in one
+//! turn, with an `xdg_wm_base.ping` behind them, whose answer says the client dispatched them all.
+//! One more turn follows, for what a turn defers to the next. Nothing waits for a time.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use std::{env, fs, mem};
+
+use dpi::LogicalSize;
+use rustix::event::{PollFd, PollFlags};
+use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::server::xdg_toplevel::{self, XdgToplevel};
+use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_manager_v1::{
+    self, ZxdgOutputManagerV1,
+};
+use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::{self, ZxdgOutputV1};
+use wayland_server::backend::{ClientData, GlobalId};
+use wayland_server::protocol::wl_buffer::{self, WlBuffer};
+use wayland_server::protocol::wl_callback::{self, WlCallback};
+use wayland_server::protocol::wl_compositor::{self, WlCompositor};
+use wayland_server::protocol::wl_output::{self, WlOutput};
+use wayland_server::protocol::wl_region::{self, WlRegion};
+use wayland_server::protocol::wl_shm::{self, WlShm};
+use wayland_server::protocol::wl_shm_pool::{self, WlShmPool};
+use wayland_server::protocol::wl_surface::{self, WlSurface};
+use wayland_server::{
+    Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
+    Resource,
+};
+use winit_core::application::ApplicationHandler;
+use winit_core::event::WindowEvent;
+use winit_core::event_loop::ActiveEventLoop;
+use winit_core::event_loop::pump_events::PumpStatus;
+use winit_core::window::{Window, WindowAttributes, WindowId};
+use winit_wayland::{ActiveEventLoopExtWayland, EventLoop};
+
+/// Set in the process that runs a test's body (`scripted`).
+const IN_CHILD: &str = "WINIT_SCRIPTED_COMPOSITOR";
+/// The file that process leaves beside its socket once the body returned: a test name that matches
+/// no test exits with success too, having run nothing.
+const RAN: &str = "ran";
+/// How long a test may take before its process is aborted, so a round trip the compositor never
+/// answers fails the test.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// What the compositor advertises.
+#[derive(Clone, Copy, Debug)]
+pub struct Globals {
+    pub outputs: &'static [OutputSpec],
+    /// The version of `zxdg_output_manager_v1`, which decides whether an output's description ends
+    /// with `zxdg_output_v1.done` (below 3) or `wl_output.done`. `None`: it is not advertised.
+    pub xdg_output: Option<u32>,
+}
+
+/// An output, 1920 × 1080 pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputSpec {
+    pub name: &'static str,
+    /// Its left edge; its top edge is 0.
+    pub x: i32,
+    pub scale: i32,
+    /// Whether the compositor describes it when the client binds it, `done` included, or only when
+    /// the script does.
+    pub described: bool,
+}
+
+/// Run `body` with a client on a compositor that advertises `globals`, in a process of its own:
+/// an event loop can be created once in a process, and it finds its compositor through the
+/// environment. `test` is the name of the calling test.
+pub fn scripted(test: &str, globals: Globals, body: impl FnOnce(Session)) {
+    if env::var_os(IN_CHILD).is_some() {
+        thread::spawn(|| {
+            thread::sleep(LIMIT);
+            let _ = writeln!(io::stderr(), "the scripted test did not end in {LIMIT:?}");
+            process::abort();
+        });
+        let socket = env::var_os("WAYLAND_DISPLAY").expect("the parent process names the socket");
+        let socket = PathBuf::from(socket);
+        let ran = socket.with_file_name(RAN);
+        body(Session::start(socket, globals));
+        fs::write(ran, []).expect("the test reports that it ran");
+        return;
+    }
+
+    static CHILDREN: AtomicUsize = AtomicUsize::new(0);
+    let child = CHILDREN.fetch_add(1, Ordering::Relaxed);
+    let directory = env::temp_dir().join(format!("winit-scripted-{}-{child}", process::id()));
+    fs::create_dir(&directory).expect("a directory for the socket");
+    let output = run_child(test, &directory);
+    let ran = directory.join(RAN).exists();
+    fs::remove_dir_all(&directory).expect("the socket's directory is removed");
+    let (stdout, stderr) =
+        (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success() && ran,
+        "{test} in its own process: {}, ran to its end: {ran}\n{stdout}\n{stderr}",
+        output.status,
+    );
+}
+
+fn run_child(test: &str, directory: &Path) -> process::Output {
+    Command::new(env::current_exe().expect("the test's executable"))
+        .args([test, "--exact", "--nocapture"])
+        .env(IN_CHILD, "1")
+        .env("WAYLAND_DISPLAY", directory.join("wayland"))
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the test's executable runs")
+}
+
+/// A client with one window, on a scripted compositor.
+// The order the fields are dropped in: the window, its event loop, then the compositor.
+pub struct Session {
+    app: App,
+    event_loop: EventLoop,
+    compositor: Compositor,
+}
+
+impl Session {
+    fn start(socket: PathBuf, globals: Globals) -> Self {
+        let compositor = Compositor::start(socket, globals);
+        let event_loop = EventLoop::new().expect("an event loop on the scripted compositor");
+        let mut session = Self { app: App::default(), event_loop, compositor };
+        session.script(|_| {});
+        assert!(session.app.window.is_some(), "the first turn creates the window");
+        session
+    }
+
+    pub fn window(&self) -> &dyn Window {
+        self.app.window.as_deref().expect("the session's window")
+    }
+
+    /// Run `script` on the compositor and flush its events at once, then run the client's turns
+    /// until it has dispatched them all, and one more. Returns what the application saw in those
+    /// turns.
+    pub fn script(&mut self, script: impl FnOnce(&mut Server) + Send + 'static) -> Vec<Entry> {
+        self.app.log.clear();
+        let ping = self.compositor.run(move |server| {
+            script(server);
+            server.ping()
+        });
+        while !self.compositor.run(move |server| server.pongs.contains(&ping)) {
+            self.turn();
+        }
+        // The answer is seen after the turn that dispatched the ping or after the next one, by
+        // which of the client's threads flushed it first. With one turn more, the next one has run
+        // either way.
+        self.turn();
+        mem::take(&mut self.app.log)
+    }
+
+    /// A turn that does not wait: it reads what the compositor flushed.
+    fn turn(&mut self) {
+        let status = self.event_loop.pump_app_events(Some(Duration::ZERO), &mut self.app);
+        assert_eq!(status, PumpStatus::Continue, "the client lost its compositor");
+    }
+}
+
+/// What the application saw.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    /// `WindowEvent::ScaleFactorChanged`.
+    Scale(f64),
+    /// What `about_to_wait` read, at the end of a turn.
+    Turn(Reading),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub monitors_generation: u64,
+    pub window_outputs_generation: u64,
+    pub current_monitor: Option<String>,
+    pub scale_factor: f64,
+}
+
+/// The scales the application was told of, in order.
+pub fn scales(log: &[Entry]) -> Vec<f64> {
+    log.iter()
+        .filter_map(|entry| match entry {
+            Entry::Scale(scale) => Some(*scale),
+            Entry::Turn(_) => None,
+        })
+        .collect()
+}
+
+/// What the last turn read.
+pub fn last(log: &[Entry]) -> &Reading {
+    log.iter()
+        .rev()
+        .find_map(|entry| match entry {
+            Entry::Turn(reading) => Some(reading),
+            Entry::Scale(_) => None,
+        })
+        .expect("a script runs a turn")
+}
+
+#[derive(Default)]
+struct App {
+    window: Option<Box<dyn Window>>,
+    log: Vec<Entry>,
+}
+
+impl ApplicationHandler for App {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let attributes =
+            WindowAttributes::default().with_surface_size(LogicalSize::new(400.0, 300.0));
+        self.window = Some(event_loop.create_window(attributes).expect("a window"));
+    }
+
+    fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            self.log.push(Entry::Scale(scale_factor));
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let window = self.window.as_deref().expect("the window is created first");
+        self.log.push(Entry::Turn(Reading {
+            monitors_generation: event_loop.monitors_generation().expect("a Wayland event loop"),
+            window_outputs_generation: event_loop
+                .window_outputs_generation()
+                .expect("a Wayland event loop"),
+            current_monitor: window
+                .current_monitor()
+                .map(|monitor| monitor.name().expect("a named output").into_owned()),
+            scale_factor: window.scale_factor(),
+        }));
+    }
+}
+
+/// A script for the server's thread. Run once, it returns the answer to send once its events are
+/// flushed.
+type Script = Box<dyn FnOnce(&mut Server) -> Answer + Send>;
+type Answer = Box<dyn FnOnce()>;
+
+/// The compositor's thread.
+struct Compositor {
+    scripts: Option<Sender<Script>>,
+    waker: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Compositor {
+    fn start(socket: PathBuf, globals: Globals) -> Self {
+        let listener = ListeningSocket::bind_absolute(socket).expect("the compositor's socket");
+        let (scripts, received) = mpsc::channel();
+        let (waker, woken) = UnixStream::pair().expect("a socket pair");
+        woken.set_nonblocking(true).expect("a non-blocking socket");
+        let thread = thread::Builder::new()
+            .name("scripted compositor".into())
+            .spawn(move || serve(&listener, globals, &received, &woken))
+            .expect("the compositor's thread");
+        Self { scripts: Some(scripts), waker, thread: Some(thread) }
+    }
+
+    /// Run `script` on the compositor's thread, after every request the client has flushed, and
+    /// return its result once its events are flushed.
+    fn run<R: Send + 'static>(&self, script: impl FnOnce(&mut Server) -> R + Send + 'static) -> R {
+        let (answer, answered) = mpsc::channel();
+        let script: Script = Box::new(move |server| {
+            let result = script(server);
+            Box::new(move || answer.send(result).expect("the test waits for the answer"))
+        });
+        self.scripts.as_ref().unwrap().send(script).expect("the compositor runs");
+        self.wake();
+        answered.recv().expect("the compositor runs the script")
+    }
+
+    fn wake(&self) {
+        (&self.waker).write_all(&[0]).expect("the compositor's thread is woken");
+    }
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        // Without its scripts' sender the thread ends at its next wake-up. It may have ended
+        // already, by a panic the test reports itself.
+        drop(self.scripts.take());
+        let _ = (&self.waker).write_all(&[0]);
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn serve(
+    listener: &ListeningSocket,
+    globals: Globals,
+    scripts: &Receiver<Script>,
+    mut woken: &UnixStream,
+) {
+    let mut display = Display::<Server>::new().expect("a display");
+    let mut server = Server::new(&display.handle(), globals);
+    loop {
+        {
+            let clients = display.backend().poll_fd();
+            let mut fds = [
+                PollFd::from_borrowed_fd(clients, PollFlags::IN),
+                PollFd::new(woken, PollFlags::IN),
+                PollFd::new(listener, PollFlags::IN),
+            ];
+            rustix::event::poll(&mut fds, None).expect("the compositor polls");
+        }
+        if let Some(stream) = listener.accept().expect("the compositor accepts its client") {
+            display.handle().insert_client(stream, Arc::new(TheClient)).expect("a client");
+        }
+        display.dispatch_clients(&mut server).expect("the client's requests");
+        // A byte only ends the poll; the channel says what for.
+        let _ = woken.read(&mut [0; 16]);
+        loop {
+            match scripts.try_recv() {
+                Ok(script) => {
+                    let answer = script(&mut server);
+                    display.flush_clients().expect("the script's events are sent");
+                    answer();
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        // The client may be gone: its test is over.
+        let _ = display.flush_clients();
+    }
+}
+
+struct TheClient;
+
+impl ClientData for TheClient {}
+
+/// The compositor's state, which a script acts on.
+pub struct Server {
+    display: DisplayHandle,
+    outputs: Vec<Output>,
+    wm_base: Option<XdgWmBase>,
+    toplevels: Vec<Toplevel>,
+    serial: u32,
+    pongs: Vec<u32>,
+}
+
+struct Output {
+    spec: OutputSpec,
+    global: GlobalId,
+    /// The client's bindings, in the order it made them: the event loop's first.
+    bound: Vec<WlOutput>,
+    xdg: Vec<ZxdgOutputV1>,
+}
+
+struct Toplevel {
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    xdg_toplevel: XdgToplevel,
+    configured: bool,
+}
+
+impl Server {
+    fn new(display: &DisplayHandle, globals: Globals) -> Self {
+        display.create_global::<Self, WlCompositor, ()>(6, ());
+        display.create_global::<Self, WlShm, ()>(1, ());
+        display.create_global::<Self, XdgWmBase, ()>(3, ());
+        if let Some(version) = globals.xdg_output {
+            display.create_global::<Self, ZxdgOutputManagerV1, ()>(version, ());
+        }
+        let outputs = globals
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(index, &spec)| Output {
+                spec,
+                global: display.create_global::<Self, WlOutput, usize>(4, index),
+                bound: Vec::new(),
+                xdg: Vec::new(),
+            })
+            .collect();
+        Self {
+            display: display.clone(),
+            outputs,
+            wm_base: None,
+            toplevels: Vec::new(),
+            serial: 0,
+            pongs: Vec::new(),
+        }
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        self.serial += 1;
+        self.serial
+    }
+
+    fn ping(&mut self) -> u32 {
+        let serial = self.next_serial();
+        self.wm_base.as_ref().expect("the client bound xdg_wm_base").ping(serial);
+        serial
+    }
+
+    /// The window's surface.
+    fn surface(&self) -> &WlSurface {
+        &self.toplevels.first().expect("the client's window").surface
+    }
+
+    /// `wl_surface.enter`, with the event loop's binding of `output`.
+    pub fn enter(&self, output: usize) {
+        self.enter_binding(output, 0);
+    }
+
+    /// `wl_surface.enter`, with the client's binding number `binding` of `output`.
+    pub fn enter_binding(&self, output: usize, binding: usize) {
+        self.surface().enter(&self.outputs[output].bound[binding]);
+    }
+
+    /// `wl_surface.leave`, with the event loop's binding of `output`.
+    pub fn leave(&self, output: usize) {
+        self.surface().leave(&self.outputs[output].bound[0]);
+    }
+
+    /// `wl_surface.preferred_buffer_scale`.
+    pub fn prefer_scale(&self, scale: i32) {
+        self.surface().preferred_buffer_scale(scale);
+    }
+
+    /// `wl_output`'s description of `output`, `done` aside.
+    pub fn describe(&self, output: usize) {
+        for bound in &self.outputs[output].bound {
+            self.outputs[output].spec.describe(bound);
+        }
+    }
+
+    /// `wl_output.done` for `output`.
+    pub fn done(&self, output: usize) {
+        for bound in &self.outputs[output].bound {
+            bound.done();
+        }
+    }
+
+    /// `zxdg_output_v1`'s description of `output`, `done` aside.
+    pub fn describe_xdg(&self, output: usize) {
+        let Output { spec, xdg, .. } = &self.outputs[output];
+        for xdg in xdg {
+            xdg.logical_position(spec.x, 0);
+            xdg.logical_size(1920 / spec.scale, 1080 / spec.scale);
+        }
+    }
+
+    /// `zxdg_output_v1.done` for `output`, which only a version below 3 sends.
+    pub fn done_xdg(&self, output: usize) {
+        for xdg in &self.outputs[output].xdg {
+            assert!(xdg.version() < 3, "`zxdg_output_v1.done` is deprecated since version 3");
+            xdg.done();
+        }
+    }
+
+    /// Describe `output` again, at another scale, `done` included.
+    pub fn rescale(&mut self, output: usize, scale: i32) {
+        self.outputs[output].spec.scale = scale;
+        for bound in &self.outputs[output].bound {
+            bound.scale(scale);
+        }
+        self.done(output);
+    }
+
+    /// `wl_registry.global_remove` for `output`.
+    pub fn remove(&self, output: usize) {
+        self.display.disable_global::<Self>(self.outputs[output].global.clone());
+    }
+}
+
+impl OutputSpec {
+    fn describe(&self, bound: &WlOutput) {
+        bound.geometry(
+            self.x,
+            0,
+            0,
+            0,
+            wl_output::Subpixel::Unknown,
+            "winit".into(),
+            self.name.into(),
+            wl_output::Transform::Normal,
+        );
+        bound.mode(wl_output::Mode::Current, 1920, 1080, 60_000);
+        bound.scale(self.scale);
+        bound.name(self.name.into());
+    }
+}
+
+impl GlobalDispatch<WlOutput, usize> for Server {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WlOutput>,
+        &output: &usize,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let bound = data_init.init(resource, output);
+        let output = &mut state.outputs[output];
+        if output.spec.described {
+            output.spec.describe(&bound);
+            bound.done();
+        }
+        output.bound.push(bound);
+    }
+}
+
+impl Dispatch<WlOutput, usize> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlOutput,
+        _: wl_output::Request,
+        _: &usize,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZxdgOutputManagerV1,
+        request: zxdg_output_manager_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_output_manager_v1::Request::GetXdgOutput { id, output } = request {
+            let &output = output.data::<usize>().expect("the compositor's output");
+            let xdg = data_init.init(id, ());
+            state.outputs[output].xdg.push(xdg);
+        }
+    }
+}
+
+impl GlobalDispatch<XdgWmBase, ()> for Server {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<XdgWmBase>,
+        (): &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        state.wm_base = Some(data_init.init(resource, ()));
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &XdgWmBase,
+        request: xdg_wm_base::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_wm_base::Request::GetXdgSurface { id, surface } => {
+                data_init.init(id, surface);
+            },
+            xdg_wm_base::Request::Pong { serial } => state.pongs.push(serial),
+            xdg_wm_base::Request::CreatePositioner { .. } => unreachable!("the test has no popup"),
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, WlSurface> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        xdg_surface: &XdgSurface,
+        request: xdg_surface::Request,
+        surface: &WlSurface,
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_surface::Request::GetToplevel { id } => {
+                let xdg_toplevel = data_init.init(id, ());
+                state.toplevels.push(Toplevel {
+                    surface: surface.clone(),
+                    xdg_surface: xdg_surface.clone(),
+                    xdg_toplevel,
+                    configured: false,
+                });
+            },
+            xdg_surface::Request::GetPopup { .. } => unreachable!("the test has no popup"),
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlSurface, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        surface: &WlSurface,
+        request: wl_surface::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_surface::Request::Frame { callback } => {
+                data_init.init(callback, ());
+            },
+            // The initial commit of a toplevel is answered with its first configure, which leaves
+            // the size to the client.
+            wl_surface::Request::Commit => {
+                let serial = state.next_serial();
+                let toplevel = state
+                    .toplevels
+                    .iter_mut()
+                    .find(|toplevel| !toplevel.configured && toplevel.surface == *surface);
+                if let Some(toplevel) = toplevel {
+                    toplevel.configured = true;
+                    toplevel.xdg_toplevel.configure(0, 0, Vec::new());
+                    toplevel.xdg_surface.configure(serial);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlCompositor,
+        request: wl_compositor::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_compositor::Request::CreateSurface { id } => {
+                data_init.init(id, ());
+            },
+            wl_compositor::Request::CreateRegion { id } => {
+                data_init.init(id, ());
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<WlShm, ()> for Server {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WlShm>,
+        (): &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let shm = data_init.init(resource, ());
+        shm.format(wl_shm::Format::Argb8888);
+        shm.format(wl_shm::Format::Xrgb8888);
+    }
+}
+
+impl Dispatch<WlShm, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlShm,
+        request: wl_shm::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_shm::Request::CreatePool { id, .. } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<WlShmPool, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlShmPool,
+        request: wl_shm_pool::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_shm_pool::Request::CreateBuffer { id, .. } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+/// Globals with nothing to say when bound.
+macro_rules! silent_globals {
+    ($($interface:ty),*) => {$(
+        impl GlobalDispatch<$interface, ()> for Server {
+            fn bind(
+                _: &mut Self,
+                _: &DisplayHandle,
+                _: &Client,
+                resource: New<$interface>,
+                (): &(),
+                data_init: &mut DataInit<'_, Self>,
+            ) {
+                data_init.init(resource, ());
+            }
+        }
+    )*};
+}
+
+silent_globals!(WlCompositor, ZxdgOutputManagerV1);
+
+/// Objects whose requests change nothing a test reads.
+macro_rules! ignored_requests {
+    ($($interface:ty: $request:ty),*) => {$(
+        impl Dispatch<$interface, ()> for Server {
+            fn request(
+                _: &mut Self,
+                _: &Client,
+                _: &$interface,
+                _: $request,
+                (): &(),
+                _: &DisplayHandle,
+                _: &mut DataInit<'_, Self>,
+            ) {
+            }
+        }
+    )*};
+}
+
+ignored_requests!(
+    WlBuffer: wl_buffer::Request,
+    WlCallback: wl_callback::Request,
+    WlRegion: wl_region::Request,
+    XdgToplevel: xdg_toplevel::Request,
+    ZxdgOutputV1: zxdg_output_v1::Request
+);
