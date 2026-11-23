@@ -64,6 +64,8 @@ changelog entry.
 - On Windows, avoid overflow when negating minimum mouse-wheel deltas.
 - On Windows, fix IME preedit cursor offsets around surrogate pairs when no
   target clause is selected.
+- On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
+  client area in the window.
 - On X11, reset the drag and drop state when a drag operation ends. A later drag no longer reuses the state of a previous drag.
 - On Wayland, fix the text input being destroyed whenever a seat capability changed. This made IME input stop working in already-running applications after the seat's capabilities were updated.
 - On Wayland, fix a panic when a popup is dropped before its queued compositor
