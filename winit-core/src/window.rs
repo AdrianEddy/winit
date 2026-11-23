@@ -949,6 +949,10 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   system.
     /// - **Web:** Sets the top-left coordinates relative to the viewport. Doesn't account for CSS
     ///   [`transform`].
+    /// - **X11:** With `WindowAttributesX11::with_static_gravity`, and on Enlightenment and FVWM,
+    ///   the window manager reads the position as the client window's, so winit adds the frame's
+    ///   extents as it last read them: the position names the frame's top-left only while those
+    ///   are the frame's (see `with_static_gravity`).
     /// - **Android / Wayland:** Unsupported.
     ///
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
