@@ -879,8 +879,9 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     /// The position of the top-left hand corner of the surface relative to the top-left hand corner
     /// of the window.
     ///
-    /// This, combined with [`outer_position`], can be useful for calculating the position of the
-    /// surface relative to the desktop.
+    /// Added to [`outer_position`], it gives the surface's position in the same coordinates:
+    /// relative to the desktop, or, for a [`WindowType::Popup`] with a parent, relative to the
+    /// parent window's content area.
     ///
     /// This may also be useful for figuring out the size of the window's decorations (such as
     /// buttons, title, etc.), but may also not correspond to that (e.g. if the title bar is made
@@ -891,6 +892,11 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///
     /// If the window does not have any decorations, and the surface is in the exact same position
     /// as the window itself, this simply returns `(0, 0)`.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows:** The window's rectangle includes the frame's invisible resize borders, so the
+    ///   offset does too, as [`outer_position`] does.
     ///
     /// [`outer_position`]: Self::outer_position
     fn surface_position(&self) -> PhysicalPosition<i32>;

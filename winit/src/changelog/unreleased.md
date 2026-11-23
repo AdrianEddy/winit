@@ -72,3 +72,5 @@ changelog entry.
 - On Wayland, fix `Window::current_monitor` panicking when another library on the
   same connection, such as an embedded browser, binds `wl_output`s of its own.
 - On Windows, fix incorrect detection of the system theme.
+- On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
+  client area in the window.

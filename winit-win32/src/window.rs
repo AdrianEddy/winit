@@ -623,8 +623,7 @@ impl CoreWindow for Window {
 
     fn surface_position(&self) -> PhysicalPosition<i32> {
         util::surface_position(self.hwnd()).map(PhysicalPosition::from).expect(
-            "Unexpected GetWindowRect or ClientToScreen failure; please report this error to \
-             rust-windowing/winit",
+            "Unexpected GetWindowInfo failure; please report this error to rust-windowing/winit",
         )
     }
 
