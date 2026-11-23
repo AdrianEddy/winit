@@ -4,10 +4,10 @@ use std::ops::BitAnd;
 use std::os::windows::prelude::{OsStrExt, OsStringExt};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{io, mem};
+use std::{io, mem, ptr};
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, HMONITOR};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, POINT, RECT, SetLastError};
+use windows_sys::Win32::Graphics::Gdi::{HMONITOR, MapWindowPoints};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
@@ -17,11 +17,11 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
-    GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsIconic,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
-    ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWPLACEMENT,
+    ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowInfo,
+    GetWindowPlacement, GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
+    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_MAXIMIZE, ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use winit_core::cursor::CursorIcon;
@@ -68,14 +68,19 @@ impl WindowArea {
                 win_to_err(unsafe { GetWindowRect(hwnd, &mut rect) })?;
             },
             WindowArea::Inner => unsafe {
-                let mut top_left = mem::zeroed();
-
-                win_to_err(ClientToScreen(hwnd, &mut top_left))?;
                 win_to_err(GetClientRect(hwnd, &mut rect))?;
-                rect.left += top_left.x;
-                rect.top += top_left.y;
-                rect.right += top_left.x;
-                rect.bottom += top_left.y;
+                // To the screen, as one rectangle: a mirrored (right-to-left) window's client
+                // origin is its right edge, and `MapWindowPoints` swaps a rectangle's left and
+                // right where a window is mirrored, "to ensure that left is not greater than
+                // right". It returns 0 on failure, and also for a client area at the screen's
+                // origin: only the last error tells them apart.
+                SetLastError(0);
+                if MapWindowPoints(hwnd, ptr::null_mut(), (&raw mut rect).cast::<POINT>(), 2) == 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(0) {
+                        return Err(error);
+                    }
+                }
             },
         }
 
@@ -84,17 +89,30 @@ impl WindowArea {
 }
 
 /// The top-left of `hwnd`'s client area relative to the top-left of its window rectangle, in
-/// physical pixels: the offset [`Window::surface_position`] reports, the client origin
-/// (`ClientToScreen` of (0, 0)) less the window rectangle's (`GetWindowRect`, which
-/// [`Window::outer_position`] reports). `GetClientRect` cannot give it: its rectangle is in client
-/// coordinates, whose "left and top members are zero" by definition.
+/// physical pixels: the offset [`Window::surface_position`] reports. `GetClientRect` cannot give
+/// it: its rectangle is in client coordinates, whose "left and top members are zero".
+///
+/// Both rectangles come from one `GetWindowInfo`, so no move from another thread can fall between
+/// two reads. Its window rectangle is `GetWindowRect`'s, which [`Window::outer_position`] reports,
+/// and its client rectangle is the client area on the screen, left of right in a mirrored window
+/// too (`WindowArea::Inner`'s); Microsoft's page for `WINDOWINFO` names no coordinate space, so the
+/// tests pin both against those reads.
+///
+/// The offset spans whatever the window rectangle has above and left of the client area: the title
+/// bar, a menu bar and the frame, with the frame's invisible resize border, which the window
+/// rectangle "may include" (`GetWindowRect`) and so [`Window::outer_position`] does too. A window
+/// with none of these, a `WS_POPUP` window or a decorated window in fullscreen, has (0, 0). An
+/// undecorated window's client area is winit's (`WM_NCCALCSIZE`): the whole window rectangle, so
+/// (0, 0); 1 pixel lower with a shadow (`with_undecorated_shadow`); and while maximized (in
+/// fullscreen too, if maximized before) the monitor's work area, so the offset is how far the
+/// window rectangle reaches past it.
 ///
 /// [`Window::surface_position`]: winit_core::window::Window::surface_position
 /// [`Window::outer_position`]: winit_core::window::Window::outer_position
 pub fn surface_position(hwnd: HWND) -> Result<(i32, i32), io::Error> {
-    let outer = WindowArea::Outer.get_rect(hwnd)?;
-    let inner = WindowArea::Inner.get_rect(hwnd)?;
-    Ok((inner.left - outer.left, inner.top - outer.top))
+    let mut info = WINDOWINFO { cbSize: mem::size_of::<WINDOWINFO>() as u32, ..Default::default() };
+    win_to_err(unsafe { GetWindowInfo(hwnd, &mut info) })?;
+    Ok((info.rcClient.left - info.rcWindow.left, info.rcClient.top - info.rcWindow.top))
 }
 
 pub fn is_maximized(window: HWND) -> bool {
@@ -385,20 +403,51 @@ mod tests {
     use std::ptr;
 
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW,
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, WS_EX_LAYOUTRTL,
         WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::*;
 
-    /// A hidden top-level window of `style`, of the predefined `STATIC` class, so no class is
-    /// registered; never shown.
-    fn hidden_window(style: u32) -> HWND {
+    type SetThreadDpiAwarenessContext =
+        unsafe extern "system" fn(value: DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
+
+    /// The calling thread per-monitor (v2) DPI aware, as a winit process is
+    /// (`dpi::become_dpi_aware`), until dropped. A window it creates is too ("the window that is
+    /// created will be associated with the DPI awareness that you set via
+    /// SetThreadDpiAwarenessContext"), so nothing read from it is DPI-virtualized, and its frame is
+    /// the one its monitor's DPI gives, at any scale. A test process builds no `EventLoop`, so it
+    /// is DPI-unaware otherwise.
+    struct PerMonitorDpiAware {
+        set: SetThreadDpiAwarenessContext,
+        previous: DPI_AWARENESS_CONTEXT,
+    }
+
+    impl PerMonitorDpiAware {
+        fn new() -> Self {
+            let set = get_function!("user32.dll", SetThreadDpiAwarenessContext)
+                .expect("Windows 10 1607 or later");
+            let previous = unsafe { set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            assert!(!previous.is_null(), "per-monitor v2 DPI awareness: Windows 10 1703 or later");
+            Self { set, previous }
+        }
+    }
+
+    impl Drop for PerMonitorDpiAware {
+        fn drop(&mut self) {
+            unsafe { (self.set)(self.previous) };
+        }
+    }
+
+    /// A hidden top-level window of `style` and `ex_style`, of the predefined `STATIC` class, so
+    /// no class is registered; never shown.
+    fn hidden_window(style: u32, ex_style: u32) -> HWND {
         let class = encode_wide("STATIC");
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                ex_style,
                 class.as_ptr(),
                 ptr::null(),
                 style,
@@ -416,13 +465,9 @@ mod tests {
         hwnd
     }
 
-    /// A titled window's client area starts its frame's width in from the left and its title bar
-    /// and frame down from the top: the frame `AdjustWindowRectExForDpi` gives for the window's
-    /// styles and DPI, not `GetClientRect`'s (0, 0).
-    #[test]
-    fn a_titled_window_s_surface_position_is_its_frame() {
-        let hwnd = hidden_window(WS_OVERLAPPEDWINDOW);
-        let (x, y) = surface_position(hwnd).unwrap();
+    /// The frame `AdjustWindowRectExForDpi` gives `hwnd` for its styles and DPI: how far its window
+    /// rectangle reaches past its client area on each side (left and top negative).
+    fn frame_of(hwnd: HWND) -> RECT {
         let adjust = ADJUST_WINDOW_RECT_EX_FOR_DPI.expect("Windows 10 1607 or later");
         let get_dpi = GET_DPI_FOR_WINDOW.expect("Windows 10 1607 or later");
         let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -435,18 +480,73 @@ mod tests {
                 get_dpi(hwnd),
             )
         };
+        assert!(ok != false.into(), "AdjustWindowRectExForDpi: {}", io::Error::last_os_error());
+        frame
+    }
+
+    /// A titled window's surface position, and its frame's top-left as `AdjustWindowRectExForDpi`
+    /// gives it, negated.
+    fn titled_window(ex_style: u32) -> ((i32, i32), (i32, i32)) {
+        let _aware = PerMonitorDpiAware::new();
+        let hwnd = hidden_window(WS_OVERLAPPEDWINDOW, ex_style);
+        let position = surface_position(hwnd);
+        let frame = frame_of(hwnd);
         unsafe { DestroyWindow(hwnd) };
-        assert!(ok != false.into());
+        (position.unwrap(), (-frame.left, -frame.top))
+    }
+
+    /// A titled window's client area starts its frame's width in from the left and its title bar
+    /// and frame down from the top: the frame `AdjustWindowRectExForDpi` gives for the window's
+    /// styles and DPI, not `GetClientRect`'s (0, 0).
+    #[test]
+    fn a_titled_window_s_surface_position_is_its_frame() {
+        let ((x, y), frame) = titled_window(0);
         assert!(y > x && x >= 0, "a title bar above, a border beside: ({x}, {y})");
-        assert_eq!((x, y), (-frame.left, -frame.top));
+        assert_eq!((x, y), frame);
+    }
+
+    /// A mirrored (right-to-left) window's client origin is its client area's right edge; its
+    /// client area still starts the frame's width in from the window rectangle's left.
+    #[test]
+    fn a_mirrored_titled_window_s_surface_position_is_its_frame() {
+        let ((x, y), frame) = titled_window(WS_EX_LAYOUTRTL);
+        assert!(y > x && x >= 0, "a title bar above, a border beside: ({x}, {y})");
+        assert_eq!((x, y), frame);
     }
 
     /// A window without a frame has its client area where the window is.
     #[test]
     fn a_frameless_window_s_surface_position_is_zero() {
-        let hwnd = hidden_window(WS_POPUP);
-        let position = surface_position(hwnd).unwrap();
+        let _aware = PerMonitorDpiAware::new();
+        let hwnd = hidden_window(WS_POPUP, 0);
+        let position = surface_position(hwnd);
         unsafe { DestroyWindow(hwnd) };
-        assert_eq!(position, (0, 0));
+        assert_eq!(position.unwrap(), (0, 0));
+    }
+
+    /// `GetWindowInfo` reads the rectangles the separate reads do: its window rectangle is
+    /// `GetWindowRect`'s, and its client rectangle `WindowArea::Inner`'s, on the screen and left of
+    /// right, the client area the frame's width in from the left, in a mirrored window too.
+    #[test]
+    fn window_info_reads_the_window_and_client_rectangles_on_the_screen() {
+        let _aware = PerMonitorDpiAware::new();
+        let edges = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+        for ex_style in [0, WS_EX_LAYOUTRTL] {
+            let hwnd = hidden_window(WS_OVERLAPPEDWINDOW, ex_style);
+            let mut info =
+                WINDOWINFO { cbSize: mem::size_of::<WINDOWINFO>() as u32, ..Default::default() };
+            let read = win_to_err(unsafe { GetWindowInfo(hwnd, &mut info) });
+            let outer = WindowArea::Outer.get_rect(hwnd);
+            let inner = WindowArea::Inner.get_rect(hwnd);
+            let frame = frame_of(hwnd);
+            unsafe { DestroyWindow(hwnd) };
+            read.unwrap();
+            let (outer, inner) = (outer.unwrap(), inner.unwrap());
+            let style = format!("ex-style {ex_style:#x}");
+            assert_eq!(edges(info.rcWindow), edges(outer), "window rectangle, {style}");
+            assert_eq!(edges(info.rcClient), edges(inner), "client rectangle, {style}");
+            assert_eq!(inner.left - outer.left, -frame.left, "client's left, {style}");
+            assert!(inner.left < inner.right, "left of right, {style}");
+        }
     }
 }
