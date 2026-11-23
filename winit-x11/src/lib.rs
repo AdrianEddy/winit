@@ -165,6 +165,7 @@ pub struct WindowAttributesX11 {
     pub(crate) base_size: Option<Size>,
     pub(crate) override_redirect: bool,
     pub(crate) x11_window_types: Vec<WindowType>,
+    pub(crate) static_gravity: bool,
 
     /// The parent window to embed this window into.
     pub(crate) embed_window: Option<XWindow>,
@@ -180,6 +181,7 @@ impl Default for WindowAttributesX11 {
             base_size: None,
             override_redirect: false,
             x11_window_types: vec![WindowType::Normal],
+            static_gravity: false,
             embed_window: None,
         }
     }
@@ -219,6 +221,28 @@ impl WindowAttributesX11 {
     /// Build window with `_NET_WM_WINDOW_TYPE` hints; defaults to `Normal`.
     pub fn with_x11_window_type(mut self, x11_window_types: Vec<WindowType>) -> Self {
         self.x11_window_types = x11_window_types;
+        self
+    }
+
+    /// Build window asking the window manager for the ICCCM `StaticGravity`; defaults to false.
+    ///
+    /// The window's position then names its own (client) window's top-left, not its frame's: "If
+    /// the win_gravity is Static, the window manager frame is positioned so that the inside
+    /// border of the client window inside the frame is in the same position on the screen as it
+    /// was when the client requested the transition from Withdrawn state" (ICCCM, section
+    /// 4.1.2.3). So a position given at creation
+    /// ([`WindowAttributes::with_position`](winit_core::window::WindowAttributes::with_position))
+    /// is where the window's surface lands, its frame around it. The window manager decides the
+    /// frame's extents; before the window is mapped a client can only ask it for an estimate
+    /// (EWMH's `_NET_REQUEST_FRAME_EXTENTS`).
+    ///
+    /// [`Window::set_outer_position`](winit_core::window::Window::set_outer_position) keeps naming
+    /// the frame's top-left: it moves the client window by the frame's extents, as ICCCM
+    /// interprets a client's later configure requests by the same gravity (section 4.1.5).
+    /// [`Window::outer_position`](winit_core::window::Window::outer_position) and
+    /// [`WindowEvent::Moved`](winit_core::event::WindowEvent::Moved) are unchanged.
+    pub fn with_static_gravity(mut self, static_gravity: bool) -> Self {
+        self.static_gravity = static_gravity;
         self
     }
 
