@@ -64,7 +64,8 @@ pub trait ActiveEventLoopExtWayland {
     /// [`ActiveEventLoop`] does not use Wayland.
     ///
     /// A change is a `wl_output` described for the first time (its first `done`), a later change
-    /// to its description (each later `done`), or its removal (the global's `global_remove`).
+    /// to its description (each later `done`), or the removal of one described (the global's
+    /// `global_remove`).
     /// The count moves once the monitor lists hold the change, and the event loop then runs
     /// [`ApplicationHandler::about_to_wait`] even if nothing else happened: an application that
     /// keeps the count it last read can compare it there, and read
