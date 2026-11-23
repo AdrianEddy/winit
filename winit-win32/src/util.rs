@@ -83,6 +83,20 @@ impl WindowArea {
     }
 }
 
+/// The top-left of `hwnd`'s client area relative to the top-left of its window rectangle, in
+/// physical pixels: the offset [`Window::surface_position`] reports, the client origin
+/// (`ClientToScreen` of (0, 0)) less the window rectangle's (`GetWindowRect`, which
+/// [`Window::outer_position`] reports). `GetClientRect` cannot give it: its rectangle is in client
+/// coordinates, whose "left and top members are zero" by definition.
+///
+/// [`Window::surface_position`]: winit_core::window::Window::surface_position
+/// [`Window::outer_position`]: winit_core::window::Window::outer_position
+pub fn surface_position(hwnd: HWND) -> Result<(i32, i32), io::Error> {
+    let outer = WindowArea::Outer.get_rect(hwnd)?;
+    let inner = WindowArea::Inner.get_rect(hwnd)?;
+    Ok((inner.left - outer.left, inner.top - outer.top))
+}
+
 pub fn is_maximized(window: HWND) -> bool {
     unsafe {
         let mut placement: WINDOWPLACEMENT = mem::zeroed();
@@ -364,4 +378,73 @@ pub(crate) unsafe fn set_window_long(
         windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, nindex, dwnewlong as i32)
             as isize
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW,
+        WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    use super::*;
+
+    /// A hidden top-level window of `style`, of the predefined `STATIC` class, so no class is
+    /// registered; never shown.
+    fn hidden_window(style: u32) -> HWND {
+        let class = encode_wide("STATIC");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                style,
+                100,
+                100,
+                400,
+                300,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW: {}", io::Error::last_os_error());
+        hwnd
+    }
+
+    /// A titled window's client area starts its frame's width in from the left and its title bar
+    /// and frame down from the top: the frame `AdjustWindowRectExForDpi` gives for the window's
+    /// styles and DPI, not `GetClientRect`'s (0, 0).
+    #[test]
+    fn a_titled_window_s_surface_position_is_its_frame() {
+        let hwnd = hidden_window(WS_OVERLAPPEDWINDOW);
+        let (x, y) = surface_position(hwnd).unwrap();
+        let adjust = ADJUST_WINDOW_RECT_EX_FOR_DPI.expect("Windows 10 1607 or later");
+        let get_dpi = GET_DPI_FOR_WINDOW.expect("Windows 10 1607 or later");
+        let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe {
+            adjust(
+                &mut frame,
+                GetWindowLongW(hwnd, GWL_STYLE) as u32,
+                false.into(),
+                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+                get_dpi(hwnd),
+            )
+        };
+        unsafe { DestroyWindow(hwnd) };
+        assert!(ok != false.into());
+        assert!(y > x && x >= 0, "a title bar above, a border beside: ({x}, {y})");
+        assert_eq!((x, y), (-frame.left, -frame.top));
+    }
+
+    /// A window without a frame has its client area where the window is.
+    #[test]
+    fn a_frameless_window_s_surface_position_is_zero() {
+        let hwnd = hidden_window(WS_POPUP);
+        let position = surface_position(hwnd).unwrap();
+        unsafe { DestroyWindow(hwnd) };
+        assert_eq!(position, (0, 0));
+    }
 }
