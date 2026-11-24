@@ -43,14 +43,15 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumThreadWindows, GW_OWNER, GWL_STYLE, GWL_USERDATA, GetClientRect, GetCursorPos, GetMenu,
-    GetWindow, HTCAPTION, HTCLIENT, LoadCursorW, MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, NCCALCSIZE_PARAMS, PEN_FLAG_BARREL, PEN_FLAG_ERASER,
-    PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PM_REMOVE, PT_PEN,
-    PT_TOUCH, PeekMessageW, PostMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL,
-    RegisterClassExW, RegisterWindowMessageA, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED,
-    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetWindowPos, SystemParametersInfoW, TranslateMessage, WHEEL_DELTA,
-    WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    GetWindow, HTCAPTION, HTCLIENT, IsZoomed, LoadCursorW, MINMAXINFO, MNC_CLOSE, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, NCCALCSIZE_PARAMS, PEN_FLAG_BARREL,
+    PEN_FLAG_ERASER, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
+    PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL,
+    RI_MOUSE_WHEEL, RegisterClassExW, RegisterWindowMessageA, SC_MINIMIZE, SC_RESTORE,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SPI_GETWHEELSCROLLCHARS,
+    SPI_GETWHEELSCROLLLINES, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetWindowPos, SystemParametersInfoW, TranslateMessage, WHEEL_DELTA, WINDOWPOS,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR,
@@ -82,7 +83,9 @@ use winit_core::event_loop::{
 };
 use winit_core::keyboard::ModifiersState;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
-use winit_core::window::{Theme, Window as CoreWindow, WindowAttributes, WindowId};
+use winit_core::window::{
+    Theme, Window as CoreWindow, WindowAttributes, WindowId, WindowState as SystemState,
+};
 
 pub(super) use self::runner::{Event, EventLoopRunner};
 use super::SelectedCursor;
@@ -102,7 +105,7 @@ use crate::monitor::{self, MonitorHandle};
 use crate::util::{WIN10_BUILD_VERSION, wrap_device_id};
 use crate::window::{self, InitData, Window};
 use crate::window_state::{CursorFlags, ImeState, WindowFlags, WindowState};
-use crate::{raw_input, util};
+use crate::{raw_input, util, window_state};
 
 // This is defined in `winuser.h` as a macro that expands to `UINT_MAX`
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
@@ -990,6 +993,10 @@ pub(crate) static DESTROY_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::Des
 // documentation in the `window_state` module for more information.
 pub(crate) static SET_RETAIN_STATE_ON_SIZE_MSG_ID: LazyMessageId =
     LazyMessageId::new("Winit::SetRetainMaximized\0");
+// Message sent by a `Window` once a change of the state the system does not report (fullscreen)
+// has applied, to report the window's state (`WindowEvent::StateChanged`).
+// WPARAM and LPARAM are unused.
+pub(crate) static REPORT_STATE_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::ReportState\0");
 static THREAD_EVENT_TARGET_WINDOW_CLASS: LazyLock<Vec<u16>> =
     LazyLock::new(|| util::encode_wide("Winit Thread Event Target"));
 /// When the taskbar is created, it registers a message with the "TaskbarCreated" string and then
@@ -1168,6 +1175,43 @@ unsafe fn move_modal_owner(window: HWND, userdata: &WindowData, x: i32, y: i32) 
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+}
+
+/// Send `WindowEvent::StateChanged` if the window's state after a `WM_SIZE` of type `size_type`
+/// differs from the state last sent ([`window_state::state_after_size`]).
+fn report_window_state(userdata: &WindowData, window: HWND, size_type: u32) {
+    report_window_state_where(userdata, window, size_type, SystemState::all());
+}
+
+/// [`report_window_state`] for the flags in `considered` only: the state is sent if one of them
+/// differs from the state last sent ([`window_state::report_needed`]). A minimized window's
+/// maximized flag is read from its placement ([`util::restores_maximized`]), one call, only for a
+/// minimized window.
+fn report_window_state_where(
+    userdata: &WindowData,
+    window: HWND,
+    size_type: u32,
+    considered: SystemState,
+) {
+    let restores_maximized = size_type == SIZE_MINIMIZED && util::restores_maximized(window);
+    let mut state = userdata.window_state_lock();
+    let fullscreen = state.fullscreen.is_some();
+    let Some(new) = window_state::state_after_size(size_type, restores_maximized, fullscreen)
+    else {
+        return;
+    };
+    if !window_state::report_needed(new, state.reported_state, considered) {
+        return;
+    }
+    state.reported_state = new;
+    drop(state);
+    userdata.send_window_event(window, WindowEvent::StateChanged(new));
+}
+
+/// The size type the window is in now ([`window_state::live_size_type`]).
+fn live_size_type(window: HWND) -> u32 {
+    let zoomed = unsafe { IsZoomed(window) } != false.into();
+    window_state::live_size_type(util::is_minimized(window), zoomed)
 }
 
 /// Repositions any anchored windows owned by `parent`. Win32 does not reposition owned windows
@@ -1558,15 +1602,20 @@ unsafe fn public_window_callback_inner(
             let h = util::hiword(lparam as u32) as u32;
             let physical_size = PhysicalSize::new(w, h);
 
-            {
+            // Whether this `WM_SIZE` comes while winit applies a style change, read once, under the
+            // lock the stored state is updated under: the state of such a message is not reported
+            // here, but at the marker's clear (`SET_RETAIN_STATE_ON_SIZE_MSG_ID`).
+            let retain = {
                 let mut w = userdata.window_state_lock();
                 // See WindowFlags::MARKER_RETAIN_STATE_ON_SIZE docs for info on why this `if` check
                 // exists.
-                if !w.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
+                let retain = w.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE);
+                if !retain {
                     let maximized = wparam == SIZE_MAXIMIZED as usize;
                     w.set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, maximized));
                 }
-            }
+                retain
+            };
 
             let mut state = userdata.window_state_lock();
             if (w, h) != (0, 0) && physical_size != state.surface_size {
@@ -1574,6 +1623,17 @@ unsafe fn public_window_callback_inner(
                 state.surface_size = physical_size;
                 drop(state);
                 userdata.send_window_event(window, SurfaceResized(physical_size));
+            } else {
+                drop(state);
+            }
+
+            // Not while winit applies a style change (`retain`): the sizes it reports then are
+            // transient. Nor for another window's change (`SIZE_MAXSHOW`, `SIZE_MAXHIDE`). The
+            // state is the window's own after `SurfaceResized`, whose handler may have minimized
+            // or maximized it: read now, not from `wParam`.
+            let own = matches!(wparam as u32, SIZE_MINIMIZED | SIZE_MAXIMIZED | SIZE_RESTORED);
+            if !retain && own {
+                report_window_state(userdata, window, live_size_type(window));
             }
             result = ProcResult::Value(0);
         },
@@ -2589,10 +2649,24 @@ unsafe fn public_window_callback_inner(
                 unsafe { DestroyWindow(window) };
                 result = ProcResult::Value(0);
             } else if msg == SET_RETAIN_STATE_ON_SIZE_MSG_ID.get() {
-                let mut window_state = userdata.window_state_lock();
-                window_state.set_window_flags_in_place(|f| {
+                userdata.window_state_lock().set_window_flags_in_place(|f| {
                     f.set(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE, wparam != 0)
                 });
+                // The style change is applied. A minimize or maximize made meanwhile, in a handler
+                // of a `WM_SIZE` the refresh sent, was not reported, the message being the
+                // refresh's: report it now. Only those flags: a borderless fullscreen's flag is
+                // reported after the resize to the monitor.
+                if wparam == 0 {
+                    report_window_state_where(
+                        userdata,
+                        window,
+                        live_size_type(window),
+                        SystemState::MINIMIZED | SystemState::MAXIMIZED,
+                    );
+                }
+                result = ProcResult::Value(0);
+            } else if msg == REPORT_STATE_MSG_ID.get() {
+                report_window_state(userdata, window, live_size_type(window));
                 result = ProcResult::Value(0);
             } else if msg == TASKBAR_CREATED.get() {
                 let skip_taskbar = userdata.window_state_lock().skip_taskbar;
