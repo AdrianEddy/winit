@@ -1285,9 +1285,15 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   The dock and the menu bar are disabled in exclusive fullscreen mode.
     /// - **Orbital / Wayland:** Does not support exclusive fullscreen mode and will no-op a
     ///   request.
-    /// - **Windows:** Screen saver is disabled in fullscreen mode.
+    /// - **Windows:** Screen saver is disabled in fullscreen mode. A [`Fullscreen::Exclusive`]
+    ///   request in a video mode its monitor does not list does nothing.
     /// - **Web:** Passing a [`MonitorHandle`] or [`VideoMode`] that was not created with detailed
     ///   monitor permissions or calling without a [transient activation] does nothing.
+    /// - **X11:** A request for a hidden window is held until it is shown. A window shown with a
+    ///   fullscreen held or recorded for it has `_NET_WM_STATE_FULLSCREEN` added to its
+    ///   `_NET_WM_STATE` before it is mapped, where the window manager lists that state in
+    ///   `_NET_SUPPORTED`; a window manager that honours it ("SHOULD", EWMH) maps the window
+    ///   fullscreen.
     ///
     /// [transient activation]: https://developer.mozilla.org/en-US/docs/Glossary/Transient_activation
     /// [`VideoMode`]: crate::monitor::VideoMode
@@ -1297,6 +1303,15 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
+    /// - **Windows:** The fullscreen last requested, from the request on, before the window has
+    ///   applied it.
+    /// - **macOS:** winit's record: a request from when winit starts applying it, and a fullscreen
+    ///   the user enters from when it starts; `None` once the window has left fullscreen or failed
+    ///   to enter it.
+    /// - **X11:** The fullscreen last requested, whether or not the window manager has applied it
+    ///   yet. When the window manager enters or leaves fullscreen on its own (the reported
+    ///   `_NET_WM_STATE_FULLSCREEN` changes, also when it withdraws a hidden window), what it did:
+    ///   `Borderless` on the window's monitor, or `None`.
     /// - **Android:** Will always return `None`.
     /// - **Orbital / Web:** Can only return `None` or `Borderless(None)`.
     /// - **Wayland:** Can return `Borderless(None)` when there are no monitors.
@@ -1861,6 +1876,27 @@ bitflags::bitflags! {
         const CLOSE  = 1 << 0;
         const MINIMIZE  = 1 << 1;
         const MAXIMIZE  = 1 << 2;
+    }
+}
+
+bitflags::bitflags! {
+    /// A window's state as the window system reports it: minimized, maximized and fullscreen,
+    /// each set or not ([`WindowEvent::StateChanged`]).
+    ///
+    /// The flags are independent: a minimized window can stay maximized or fullscreen, the state
+    /// it returns to, where the window system reports so. The empty set is a window in none of
+    /// them.
+    ///
+    /// [`WindowEvent::StateChanged`]: crate::event::WindowEvent::StateChanged
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+    pub struct WindowState: u32 {
+        /// The window is maximized ([`Window::is_maximized`]).
+        const MAXIMIZED = 1 << 0;
+        /// The window is fullscreen ([`Window::fullscreen`]).
+        const FULLSCREEN = 1 << 1;
+        /// The window is minimized ([`Window::is_minimized`]).
+        const MINIMIZED = 1 << 2;
     }
 }
 
