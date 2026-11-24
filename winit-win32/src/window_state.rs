@@ -8,19 +8,23 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
     GetWindowLongW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED,
-    MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
+    MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use winit_core::icon::Icon;
 use winit_core::keyboard::ModifiersState;
 use winit_core::monitor::Fullscreen;
-use winit_core::window::{ImeCapabilities, Theme, WindowAttributes, WindowPositioner, WindowType};
+use winit_core::window::{
+    ImeCapabilities, Theme, WindowAttributes, WindowPositioner, WindowState as SystemState,
+    WindowType,
+};
 
 use crate::{SelectedCursor, WindowAttributesWindows, event_loop, util};
 
@@ -46,6 +50,8 @@ pub(crate) struct WindowState {
 
     pub modifiers_state: ModifiersState,
     pub fullscreen: Option<Fullscreen>,
+    /// The state last sent in `WindowEvent::StateChanged`.
+    pub reported_state: SystemState,
     pub current_theme: Theme,
     pub preferred_theme: Option<Theme>,
 
@@ -203,6 +209,7 @@ impl WindowState {
 
             modifiers_state: ModifiersState::default(),
             fullscreen: None,
+            reported_state: SystemState::empty(),
             current_theme,
             preferred_theme,
             window_flags: WindowFlags::empty(),
@@ -391,12 +398,10 @@ impl WindowFlags {
         }
 
         if new.contains(WindowFlags::VISIBLE) {
-            let flag = if !self.contains(WindowFlags::MARKER_ACTIVATE) {
-                self.set(WindowFlags::MARKER_ACTIVATE, true);
-                SW_SHOWNOACTIVATE
-            } else {
-                SW_SHOW
-            };
+            let flag = show_command(
+                self.contains(WindowFlags::VISIBLE),
+                new.contains(WindowFlags::MARKER_ACTIVATE),
+            );
             unsafe {
                 ShowWindow(window, flag);
             }
@@ -600,5 +605,155 @@ impl CursorFlags {
         }
 
         Ok(())
+    }
+}
+
+/// The size type the window is in now — what a `WM_SIZE` sent for it now would carry — from
+/// whether it is iconic and zoomed (`IsIconic`, `IsZoomed`): read after the application has
+/// handled a `WM_SIZE`, which may have minimized or maximized the window, so that the state
+/// reported last is the window's own.
+pub(crate) fn live_size_type(iconic: bool, zoomed: bool) -> u32 {
+    if iconic {
+        SIZE_MINIMIZED
+    } else if zoomed {
+        SIZE_MAXIMIZED
+    } else {
+        SIZE_RESTORED
+    }
+}
+
+/// The `ShowWindow` command `apply_diff` shows a visible window with: `SW_SHOW` for a window to
+/// activate (`WindowAttributes::active`); otherwise, at its first show, `SW_SHOWNOACTIVATE`
+/// ("Displays a window in its most recent size and position", not activated), and when it is
+/// visible already `SW_SHOWNA` ("Displays the window in its current size and position", not
+/// activated): `SW_SHOWNOACTIVATE`, like `SW_SHOWNORMAL`, would restore a maximized or minimized
+/// window at every other flag change, and the restore and the flag's own change both be reported.
+pub(crate) fn show_command(visible: bool, activate: bool) -> SHOW_WINDOW_CMD {
+    if activate {
+        SW_SHOW
+    } else if visible {
+        SW_SHOWNA
+    } else {
+        SW_SHOWNOACTIVATE
+    }
+}
+
+/// The window's state after a `WM_SIZE` whose type (its `wParam`) is `size_type`, given whether a
+/// minimized window is restored maximized (its placement's `WPF_RESTORETOMAXIMIZED`,
+/// [`util::restores_maximized`]) and whether the window is fullscreen (winit's own state, as the
+/// system has none), or `None` for the types that report another window's change
+/// (`SIZE_MAXSHOW`, `SIZE_MAXHIDE`).
+///
+/// A minimized window is maximized as it returns to, which its placement records, and is
+/// fullscreen as winit has it; a maximized or restored one is that, and fullscreen as winit has
+/// it.
+pub(crate) fn state_after_size(
+    size_type: u32,
+    restores_maximized: bool,
+    fullscreen: bool,
+) -> Option<SystemState> {
+    let fullscreen = if fullscreen { SystemState::FULLSCREEN } else { SystemState::empty() };
+    match size_type {
+        SIZE_MINIMIZED => {
+            let maximized =
+                if restores_maximized { SystemState::MAXIMIZED } else { SystemState::empty() };
+            Some(maximized | fullscreen | SystemState::MINIMIZED)
+        },
+        SIZE_MAXIMIZED => Some(SystemState::MAXIMIZED | fullscreen),
+        SIZE_RESTORED => Some(fullscreen),
+        _ => None,
+    }
+}
+
+/// Whether the state `new` is to be reported, given the state last reported and the flags
+/// considered: a report goes out when one of them differs.
+pub(crate) fn report_needed(
+    new: SystemState,
+    reported: SystemState,
+    considered: SystemState,
+) -> bool {
+    !((new ^ reported) & considered).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SIZE_MAXHIDE, SIZE_MAXSHOW};
+
+    use super::*;
+
+    #[test]
+    fn a_size_message_gives_the_state_the_window_is_in() {
+        let none = SystemState::empty();
+        let max = SystemState::MAXIMIZED;
+        let full = SystemState::FULLSCREEN;
+        let min = SystemState::MINIMIZED;
+        // Minimized: maximized as the window returns to, from its placement.
+        assert_eq!(state_after_size(SIZE_MINIMIZED, false, false), Some(min));
+        assert_eq!(state_after_size(SIZE_MINIMIZED, true, false), Some(min | max));
+        assert_eq!(state_after_size(SIZE_MINIMIZED, false, true), Some(min | full));
+        assert_eq!(state_after_size(SIZE_MINIMIZED, true, true), Some(min | max | full));
+        // Restored, to maximized or to normal: what the window is; the placement is a minimized
+        // window's.
+        assert_eq!(state_after_size(SIZE_MAXIMIZED, false, false), Some(max));
+        assert_eq!(state_after_size(SIZE_RESTORED, true, false), Some(none));
+        assert_eq!(state_after_size(SIZE_RESTORED, false, false), Some(none));
+        // Fullscreen is winit's.
+        assert_eq!(state_after_size(SIZE_RESTORED, false, true), Some(full));
+        assert_eq!(state_after_size(SIZE_MAXIMIZED, false, true), Some(max | full));
+        // Another window's change.
+        assert_eq!(state_after_size(SIZE_MAXSHOW, false, false), None);
+        assert_eq!(state_after_size(SIZE_MAXHIDE, true, false), None);
+    }
+
+    #[test]
+    fn a_minimize_reports_the_maximized_flag_the_window_returns_to() {
+        let max = SystemState::MAXIMIZED;
+        let min = SystemState::MINIMIZED;
+        // A handler that minimizes a window it restored from maximized: the window returns to
+        // normal, though the state last reported was maximized.
+        assert_eq!(state_after_size(SIZE_MINIMIZED, false, false), Some(min));
+        // A handler that minimizes a window it maximized: the window returns to maximized, though
+        // the state last reported was normal.
+        assert_eq!(state_after_size(SIZE_MINIMIZED, true, false), Some(min | max));
+    }
+
+    #[test]
+    fn the_retain_marker_s_clear_reports_only_a_minimize_or_maximize() {
+        let none = SystemState::empty();
+        let max = SystemState::MAXIMIZED;
+        let full = SystemState::FULLSCREEN;
+        let min = SystemState::MINIMIZED;
+        let min_max = SystemState::MINIMIZED | SystemState::MAXIMIZED;
+        // A minimize made under the marker: reported at its clear.
+        assert!(report_needed(min, none, min_max));
+        assert!(report_needed(min | max, max, min_max));
+        // Only the fullscreen flag differs (a borderless fullscreen's refresh): not reported at
+        // the clear, but after the resize to the monitor.
+        assert!(!report_needed(full, none, min_max));
+        // Nothing differs.
+        assert!(!report_needed(max, max, min_max));
+        // Every flag is considered by the size and state messages' report.
+        assert!(report_needed(full, none, SystemState::all()));
+    }
+
+    #[test]
+    fn a_window_not_to_activate_is_shown_in_its_current_state_once_visible() {
+        // First show: in its most recent size and position, not activated.
+        assert_eq!(show_command(false, false), SW_SHOWNOACTIVATE);
+        // Visible already: in its current size and position (a maximized window stays so), not
+        // activated.
+        assert_eq!(show_command(true, false), SW_SHOWNA);
+        // A window to activate.
+        assert_eq!(show_command(false, true), SW_SHOW);
+        assert_eq!(show_command(true, true), SW_SHOW);
+    }
+
+    #[test]
+    fn the_size_type_the_window_is_in_comes_from_its_styles() {
+        assert_eq!(live_size_type(false, false), SIZE_RESTORED);
+        assert_eq!(live_size_type(false, true), SIZE_MAXIMIZED);
+        // An iconic window is minimized, whether or not it returns to maximized.
+        assert_eq!(live_size_type(true, false), SIZE_MINIMIZED);
+        assert_eq!(live_size_type(true, true), SIZE_MINIMIZED);
     }
 }

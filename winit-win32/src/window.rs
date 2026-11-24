@@ -857,6 +857,16 @@ impl CoreWindow for Window {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
 
+        // An exclusive fullscreen in a video mode its monitor does not list is refused before winit
+        // records it: the window's thread would abandon it, leaving `fullscreen()` answering a
+        // fullscreen the window never entered, with no state reported.
+        if let Some(Fullscreen::Exclusive(monitor, video_mode)) = &fullscreen {
+            let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
+            if !monitor.video_mode_handles().any(|mode| &mode.mode == video_mode) {
+                return;
+            }
+        }
+
         let mut window_state_lock = window_state.lock().unwrap();
         let old_fullscreen = window_state_lock.fullscreen.clone();
 
@@ -1009,6 +1019,12 @@ impl CoreWindow for Window {
                         }
                     }
                 },
+            }
+
+            // The system has no fullscreen state, so a change that leaves the window's size as
+            // it was sends no `WM_SIZE` to report it from.
+            unsafe {
+                SendMessageW(window.hwnd(), event_loop::REPORT_STATE_MSG_ID.get(), 0, 0);
             }
         });
     }
