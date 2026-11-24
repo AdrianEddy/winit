@@ -424,6 +424,20 @@ impl EventLoop {
                 app.window_event(&self.active_event_loop, window_id, event);
             }
 
+            // Read here, not at each configure, so the turn reports the state it ends in.
+            if compositor_update.configured {
+                let state = self.with_state(|state| {
+                    let windows = state.windows.get_mut();
+                    windows
+                        .get(&window_id)
+                        .and_then(|window| window.lock().unwrap().take_state_change())
+                });
+                if let Some(state) = state {
+                    let event = WindowEvent::StateChanged(state);
+                    app.window_event(&self.active_event_loop, window_id, event);
+                }
+            }
+
             if compositor_update.close_window {
                 app.window_event(&self.active_event_loop, window_id, WindowEvent::CloseRequested);
             }

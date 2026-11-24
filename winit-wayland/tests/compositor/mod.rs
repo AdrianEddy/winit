@@ -7,6 +7,9 @@
 //! [`Session::script`]: the script's events go out in one flush, so the client reads them in one
 //! turn, with an `xdg_wm_base.ping` behind them, whose answer says the client dispatched them all.
 //! One more turn follows, for what a turn defers to the next. Nothing waits for a time.
+//!
+//! Each test target compiles this module and uses a part of it.
+#![allow(dead_code, reason = "each test target uses a part of the compositor")]
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -45,7 +48,7 @@ use winit_core::application::ApplicationHandler;
 use winit_core::event::WindowEvent;
 use winit_core::event_loop::ActiveEventLoop;
 use winit_core::event_loop::pump_events::PumpStatus;
-use winit_core::window::{Window, WindowAttributes, WindowId};
+use winit_core::window::{Window, WindowAttributes, WindowId, WindowState};
 use winit_wayland::{ActiveEventLoopExtWayland, EventLoop};
 
 /// Set in the process that runs a test's body (`scripted`).
@@ -176,6 +179,8 @@ impl Session {
 pub enum Entry {
     /// `WindowEvent::ScaleFactorChanged`.
     Scale(f64),
+    /// `WindowEvent::StateChanged`.
+    State(WindowState),
     /// What `about_to_wait` read, at the end of a turn.
     Turn(Reading),
 }
@@ -193,7 +198,17 @@ pub fn scales(log: &[Entry]) -> Vec<f64> {
     log.iter()
         .filter_map(|entry| match entry {
             Entry::Scale(scale) => Some(*scale),
-            Entry::Turn(_) => None,
+            Entry::State(_) | Entry::Turn(_) => None,
+        })
+        .collect()
+}
+
+/// The states the application was told of, in order.
+pub fn states(log: &[Entry]) -> Vec<WindowState> {
+    log.iter()
+        .filter_map(|entry| match entry {
+            Entry::State(state) => Some(*state),
+            Entry::Scale(_) | Entry::Turn(_) => None,
         })
         .collect()
 }
@@ -204,7 +219,7 @@ pub fn last(log: &[Entry]) -> &Reading {
         .rev()
         .find_map(|entry| match entry {
             Entry::Turn(reading) => Some(reading),
-            Entry::Scale(_) => None,
+            Entry::Scale(_) | Entry::State(_) => None,
         })
         .expect("a script runs a turn")
 }
@@ -223,8 +238,12 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
-            self.log.push(Entry::Scale(scale_factor));
+        match event {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.log.push(Entry::Scale(scale_factor))
+            },
+            WindowEvent::StateChanged(state) => self.log.push(Entry::State(state)),
+            _ => {},
         }
     }
 
@@ -423,6 +442,16 @@ impl Server {
     /// `wl_surface.leave`, with the event loop's binding of `output`.
     pub fn leave(&self, output: usize) {
         self.surface().leave(&self.outputs[output].bound[0]);
+    }
+
+    /// `xdg_toplevel.configure` with `states`, leaving the size to the client, and its
+    /// `xdg_surface.configure`.
+    pub fn configure(&mut self, states: &[xdg_toplevel::State]) {
+        let serial = self.next_serial();
+        let toplevel = self.toplevels.first().expect("the client's window");
+        let states = states.iter().flat_map(|&state| u32::from(state).to_ne_bytes()).collect();
+        toplevel.xdg_toplevel.configure(0, 0, states);
+        toplevel.xdg_surface.configure(serial);
     }
 
     /// `wl_surface.preferred_buffer_scale`.
