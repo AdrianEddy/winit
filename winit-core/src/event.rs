@@ -16,7 +16,7 @@ use crate::event_loop::{AsyncRequestSerial, DndAction};
 use crate::keyboard::{self, ModifiersKeyState, ModifiersKeys, ModifiersState};
 #[cfg(doc)]
 use crate::window::Window;
-use crate::window::{ActivationToken, Theme};
+use crate::window::{ActivationToken, Theme, WindowState};
 
 /// Describes the reason the event loop is resuming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -532,6 +532,52 @@ pub enum WindowEvent {
     /// [`padding`]: https://developer.mozilla.org/en-US/docs/Web/CSS/padding
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     Occluded(bool),
+
+    /// The window's state changed: the window was minimized, maximized or made fullscreen, or it
+    /// left one of those, at the application's request or by the window system's own (the title
+    /// bar's buttons, a keyboard shortcut, a window manager rule).
+    ///
+    /// Carries the whole new state, as the window system reports it, and is sent only when that
+    /// differs from the last one sent. A window starts at [`WindowState::empty`], so a window
+    /// created minimized, maximized or fullscreen reports that state once the window system has
+    /// applied it. [`Window::is_minimized`], [`Window::is_maximized`] and [`Window::fullscreen`]
+    /// read it at any time, by the same rules, except where noted below. Except on macOS, a
+    /// fullscreen window can also be maximized: both flags are set.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows:** Read from the window at each `WM_SIZE` that reports the window's own state,
+    ///   after [`WindowEvent::SurfaceResized`] (whose handler may change the state), and after
+    ///   [`Window::set_fullscreen`] has applied. A minimized window keeps the maximized flag it
+    ///   returns to, which [`Window::is_maximized`] does not read: it is `false` while the window
+    ///   is minimized. [`Window::fullscreen`] answers winit's record of the last request from the
+    ///   request on, before the window has applied it.
+    /// - **macOS:** Read when the window is minimized or restored, enters or leaves fullscreen, or
+    ///   is moved or resized other than by a live resize, whose end reads it. A fullscreen window
+    ///   is not also maximized. The getters read otherwise: [`Window::is_maximized`] is the
+    ///   window's zoomed state, fullscreen or not, and [`Window::fullscreen`] is winit's record, of
+    ///   a request from when winit starts applying it and of a fullscreen the user enters from when
+    ///   it starts, `None` once the window has left fullscreen or failed to enter it.
+    /// - **X11:** Read when the window manager changes the window's `WM_STATE` or `_NET_WM_STATE`,
+    ///   as the two read when winit handles the notification, so one event can report several
+    ///   changes, and a change can be reported before the [`WindowEvent::SurfaceResized`] that goes
+    ///   with it. The `_NET_WM_STATE_FULLSCREEN` winit writes before a window's map is read the
+    ///   same way, and reported before the window manager has mapped the window. Minimized while
+    ///   `WM_STATE` is `IconicState`, or `WithdrawnState` after it, and `_NET_WM_STATE` has
+    ///   `_NET_WM_STATE_HIDDEN` where the window manager supports it; maximized with both
+    ///   `_NET_WM_STATE_MAXIMIZED_HORZ` and `_NET_WM_STATE_MAXIMIZED_VERT`; fullscreen with
+    ///   `_NET_WM_STATE_FULLSCREEN`. [`Window::fullscreen`] answers a request the window manager
+    ///   has not applied yet, and follows it when it enters or leaves fullscreen on its own.
+    /// - **Wayland:** Read once per event loop turn, from the last `xdg_toplevel.configure` of the
+    ///   turn, after its resize. The protocol reports no minimized state, so
+    ///   [`WindowState::MINIMIZED`] is never set.
+    /// - **iOS / Android / Web / Orbital:** Unsupported.
+    ///
+    /// [`Window::is_minimized`]: crate::window::Window::is_minimized
+    /// [`Window::is_maximized`]: crate::window::Window::is_maximized
+    /// [`Window::fullscreen`]: crate::window::Window::fullscreen
+    /// [`Window::set_fullscreen`]: crate::window::Window::set_fullscreen
+    StateChanged(WindowState),
 
     /// Emitted when a window should be redrawn.
     ///
