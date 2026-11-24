@@ -8,6 +8,7 @@ pub mod core_foundation;
 pub mod event_handler;
 #[cfg(feature = "foundation")]
 pub mod foundation;
+pub mod maximize;
 #[cfg(feature = "positioner")]
 pub mod positioner;
 pub mod text;
