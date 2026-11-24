@@ -1589,13 +1589,12 @@ impl UnownedWindow {
         mut x: i32,
         mut y: i32,
     ) -> Result<VoidCookie<'_>, X11Error> {
-        // The position names the frame's top-left: where requests name the client window's, move
-        // it by the frame's extents.
+        // The position names the frame's top-left, as `outer_position` reads it: where requests
+        // name the client window's, ask for the client window's position in that frame.
         if self.requests_name_the_client() {
             let extents = self.shared_state_lock().frame_extents.clone();
             if let Some(extents) = extents {
-                x += cast_dimension_to_hint(extents.frame_extents.left);
-                y += cast_dimension_to_hint(extents.frame_extents.top);
+                (x, y) = extents.outer_pos_to_inner(x, y);
             } else {
                 self.update_cached_frame_extents();
                 return self.set_position_inner(x, y);

@@ -81,6 +81,13 @@ impl FrameExtentsHeuristic {
         (x - left, y - top)
     }
 
+    /// The client window's position for the frame position `(x, y)`: the inverse of
+    /// [`Self::inner_pos_to_outer`], by the same [`Self::surface_position`].
+    pub fn outer_pos_to_inner(&self, x: i32, y: i32) -> (i32, i32) {
+        let (left, top) = self.surface_position();
+        (x + left, y + top)
+    }
+
     pub fn surface_size_to_outer(&self, width: u32, height: u32) -> (u32, u32) {
         (
             width.saturating_add(
@@ -278,6 +285,33 @@ impl XConnection {
             // border value. This is convenient, since we can use it to get an accurate frame.
             let frame_extents = FrameExtents::from_border(border.into());
             FrameExtentsHeuristic { frame_extents, heuristic_path: UnsupportedBordered }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame position read from a client window position goes back to that client window
+    /// position, on every path of the heuristic: a position read and a position asked for name
+    /// the same point. On the bordered path the client window is its own outer window, so the
+    /// border is no offset either way.
+    #[test]
+    fn a_frame_position_goes_back_to_the_client_position_it_was_read_from() {
+        use FrameExtentsHeuristicPath::*;
+        let framed = FrameExtents::new(1, 1, 22, 5);
+        for (frame_extents, heuristic_path, offset) in [
+            (framed.clone(), Supported, (1, 22)),
+            (framed, UnsupportedNested, (1, 22)),
+            (FrameExtents::from_border(1), UnsupportedBordered, (0, 0)),
+        ] {
+            let heuristic = FrameExtentsHeuristic { frame_extents, heuristic_path };
+            let path = &heuristic.heuristic_path;
+            assert_eq!(heuristic.surface_position(), offset, "{path:?}");
+            let (x, y) = heuristic.inner_pos_to_outer(101, 77);
+            assert_eq!((x, y), (101 - offset.0, 77 - offset.1), "{path:?}");
+            assert_eq!(heuristic.outer_pos_to_inner(x, y), (101, 77), "{path:?}");
         }
     }
 }
