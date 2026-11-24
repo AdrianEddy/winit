@@ -239,15 +239,19 @@ impl WindowAttributesX11 {
     /// [`Window::set_outer_position`](winit_core::window::Window::set_outer_position) keeps naming
     /// the frame's top-left as far as winit knows the frame. ICCCM interprets a client's later
     /// configure requests by the same gravity (section 4.1.5), so it asks for the client window at
-    /// the position plus the frame's extents as winit last read them (`_NET_FRAME_EXTENTS`, or a
-    /// heuristic where the window manager sets none). Where those are not the frame the window
-    /// has, the frame lands off the position by the difference, and where they read zero the
-    /// position names the client window's top-left:
+    /// the position plus the client window's offset in the frame as winit last read it, the offset
+    /// [`Window::surface_position`](winit_core::window::Window::surface_position) answers (from
+    /// `_NET_FRAME_EXTENTS`, or a heuristic where the window manager sets none). Where that is not
+    /// the frame the window has, the frame lands off the position by the difference, and where it
+    /// reads zero the position names the client window's top-left:
     /// - before the window manager has framed the window, as it sets no extents until then;
     /// - right after the window's decorations, maximized or fullscreen state change, where winit
     ///   reads the extents again before the window manager has answered;
     /// - where winit's heuristic zeroes the extents the window manager reports, for a window it
-    ///   finds not nested in a frame (rust-windowing/winit#4445).
+    ///   finds not nested in a frame (rust-windowing/winit#4445);
+    /// - where the heuristic finds the window not nested but bordered, as a window manager that
+    ///   does not reparent its windows draws a border on the client window itself (xmonad, dwm), a
+    ///   border `outer_position` leaves out too.
     ///
     /// [`Window::outer_position`](winit_core::window::Window::outer_position),
     /// [`Window::surface_position`](winit_core::window::Window::surface_position) and
