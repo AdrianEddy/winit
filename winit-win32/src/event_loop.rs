@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumThreadWindows, GW_OWNER, GWL_STYLE, GWL_USERDATA, GetClientRect, GetCursorPos, GetMenu,
-    GetWindow, HTCAPTION, HTCLIENT, IsZoomed, LoadCursorW, MINMAXINFO, MNC_CLOSE, MSG,
+    GetWindow, HTCAPTION, HTCLIENT, IsIconic, IsZoomed, LoadCursorW, MINMAXINFO, MNC_CLOSE, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, NCCALCSIZE_PARAMS, PEN_FLAG_BARREL,
     PEN_FLAG_ERASER, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
     PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL,
@@ -1538,10 +1538,26 @@ unsafe fn public_window_callback_inner(
             use winit_core::event::WindowEvent::Moved;
 
             let windowpos = lparam as *const WINDOWPOS;
+
+            // The inset of the window's normal frame, which `surface_position` answers while the
+            // window is minimized, at its normal placement (`outer_position`). Read only when this
+            // change can have changed it ([`window_state::frame_may_have_changed`]).
+            if window_state::frame_may_have_changed(unsafe { (*windowpos).flags })
+                && unsafe { IsIconic(window) == 0 && IsZoomed(window) == 0 }
+                && let Ok(inset) = util::surface_position(window)
+            {
+                userdata.window_state_lock().restored_surface_position = Some(inset);
+            }
+
             if unsafe { (*windowpos).flags & SWP_NOMOVE != SWP_NOMOVE } {
-                let physical_position =
-                    unsafe { PhysicalPosition::new((*windowpos).x, (*windowpos).y) };
-                userdata.send_window_event(window, Moved(physical_position));
+                // A minimized window's position is where it is restored to (`outer_position`),
+                // which the system's move to where it parks a minimized window does not change:
+                // no `Moved` for it.
+                if unsafe { IsIconic(window) } == 0 {
+                    let physical_position =
+                        unsafe { PhysicalPosition::new((*windowpos).x, (*windowpos).y) };
+                    userdata.send_window_event(window, Moved(physical_position));
+                }
 
                 unsafe { reposition_owned_windows(window) };
             }

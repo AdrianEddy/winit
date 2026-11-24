@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, mem, ptr};
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, POINT, RECT, SetLastError};
-use windows_sys::Win32::Graphics::Gdi::{HMONITOR, MapWindowPoints};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints,
+    MonitorFromPoint,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
@@ -17,12 +20,13 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowInfo,
-    GetWindowPlacement, GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
-    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
-    IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_MAXIMIZE, ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED,
+    ClipCursor, GWL_EXSTYLE, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics,
+    GetWindowInfo, GetWindowPlacement, GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IDC_WAIT, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_SHOWMINNOACTIVE,
+    SetWindowPlacement, ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use winit_core::cursor::CursorIcon;
@@ -123,9 +127,86 @@ fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, io::Error> {
     Ok(placement)
 }
 
+/// How far `WINDOWPLACEMENT`'s rectangles are from screen coordinates for `hwnd` at `point`: a
+/// top-level window without `WS_EX_TOOLWINDOW` has them "in workspace coordinates", whose origin is
+/// the top-left of the work area of the monitor at `point` ("Workspace coordinates differ from
+/// screen coordinates in that they take the locations and sizes of application toolbars (including
+/// the taskbar) into account", `WINDOWPLACEMENT`).
+fn workspace_offset(hwnd: HWND, point: POINT) -> (i32, i32) {
+    if unsafe { get_window_long(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW != 0 {
+        return (0, 0);
+    }
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut info =
+        MONITORINFO { cbSize: mem::size_of::<MONITORINFO>() as u32, ..unsafe { mem::zeroed() } };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return (0, 0);
+    }
+    (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top)
+}
+
+/// The window rectangle `hwnd` is restored to, in screen coordinates: its normal placement
+/// (`WINDOWPLACEMENT::rcNormalPosition`), which is where a minimized window is, as opposed to the
+/// rectangle `GetWindowRect` gives it while minimized.
+pub fn normal_window_rect(hwnd: HWND) -> Result<RECT, io::Error> {
+    let placement = window_placement(hwnd)?;
+    let mut rect = placement.rcNormalPosition;
+    let (dx, dy) = workspace_offset(hwnd, POINT { x: rect.left, y: rect.top });
+    rect.left += dx;
+    rect.right += dx;
+    rect.top += dy;
+    rect.bottom += dy;
+    Ok(rect)
+}
+
+/// Put the window rectangle `hwnd` is restored to (its normal placement) at `(x, y)`, in screen
+/// coordinates, its size unchanged, leaving the window as it is: minimized, or hidden
+/// ([`normal_placement_at`]). A minimized window needs it: `SetWindowPos` would move the minimized
+/// window and leave where it is restored to as it was. Call it on the window's thread, which
+/// `SetWindowPlacement` blocks on otherwise.
+pub fn set_normal_window_position(hwnd: HWND, x: i32, y: i32) -> Result<(), io::Error> {
+    let placement = window_placement(hwnd)?;
+    let offset = workspace_offset(hwnd, POINT { x, y });
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    let placement = normal_placement_at(placement, x, y, offset, visible, iconic);
+    win_to_err(unsafe { SetWindowPlacement(hwnd, &placement) })
+}
+
+/// `placement` with its normal rectangle at `(x, y)` in screen coordinates, `offset` the
+/// workspace offset there ([`workspace_offset`]), its size unchanged.
+///
+/// `SetWindowPlacement` applies `showCmd` too, so it keeps the window as it is: a hidden window
+/// hidden, and a minimized one minimized without activating it (`SW_SHOWMINNOACTIVE`; a minimized
+/// window placed is not made the active one). And the window is restored normal, at that rectangle:
+/// placing a window un-maximizes it, so one minimized from maximized no longer restores maximized
+/// (`WPF_RESTORETOMAXIMIZED` cleared).
+pub(crate) fn normal_placement_at(
+    mut placement: WINDOWPLACEMENT,
+    x: i32,
+    y: i32,
+    (dx, dy): (i32, i32),
+    visible: bool,
+    iconic: bool,
+) -> WINDOWPLACEMENT {
+    let rect = &mut placement.rcNormalPosition;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    *rect = RECT { left: x - dx, top: y - dy, right: x - dx + width, bottom: y - dy + height };
+    placement.showCmd = if !visible {
+        SW_HIDE as u32
+    } else if iconic {
+        SW_SHOWMINNOACTIVE as u32
+    } else {
+        placement.showCmd
+    };
+    placement.flags &= !WPF_RESTORETOMAXIMIZED;
+    placement
+}
+
 /// Whether the minimized window `hwnd` is restored maximized: its placement's
 /// `WPF_RESTORETOMAXIMIZED` (`WINDOWPLACEMENT`), which the system sets when it minimizes a
-/// maximized window (observed on Windows 11). `false` where the placement cannot be read.
+/// maximized window, and which placing the window clears ([`normal_placement_at`]); both observed
+/// on Windows 11. `false` where the placement cannot be read.
 pub fn restores_maximized(hwnd: HWND) -> bool {
     window_placement(hwnd).is_ok_and(|placement| placement.flags & WPF_RESTORETOMAXIMIZED != 0)
 }
@@ -418,11 +499,42 @@ mod tests {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, WS_EX_LAYOUTRTL,
-        WS_OVERLAPPEDWINDOW, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongW, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, WS_EX_LAYOUTRTL, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::*;
+
+    /// **A placement written for a window moves its normal rectangle and keeps the window as it
+    /// is**: the rectangle at the position, less the workspace offset, its size kept; a hidden
+    /// window hidden; a minimized one minimized without activating it (`SW_SHOWMINNOACTIVE`); and
+    /// restored normal, as placing a window un-maximizes it (`WPF_RESTORETOMAXIMIZED` cleared).
+    #[test]
+    fn a_normal_placement_moves_the_rectangle_and_keeps_the_window_as_it_is() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINIMIZED, SW_SHOWNORMAL};
+
+        let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
+        placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
+        placement.rcNormalPosition = RECT { left: 10, top: 20, right: 110, bottom: 220 };
+        placement.showCmd = SW_SHOWMINIMIZED as u32;
+        placement.flags = WPF_RESTORETOMAXIMIZED;
+        let rect = |p: &WINDOWPLACEMENT| {
+            let r = p.rcNormalPosition;
+            (r.left, r.top, r.right, r.bottom)
+        };
+
+        let minimized = normal_placement_at(placement, 300, 400, (5, 7), true, true);
+        assert_eq!(rect(&minimized), (295, 393, 395, 593), "at the position, its size kept");
+        assert_eq!(minimized.showCmd, SW_SHOWMINNOACTIVE as u32, "minimized, not activated");
+        assert_eq!(minimized.flags & WPF_RESTORETOMAXIMIZED, 0, "restored normal, not maximized");
+
+        let hidden = normal_placement_at(placement, 300, 400, (0, 0), false, true);
+        assert_eq!(hidden.showCmd, SW_HIDE as u32, "a hidden window stays hidden");
+
+        placement.showCmd = SW_SHOWNORMAL as u32;
+        let shown = normal_placement_at(placement, 300, 400, (0, 0), true, false);
+        assert_eq!(shown.showCmd, SW_SHOWNORMAL as u32, "a shown window keeps its show state");
+    }
 
     type SetThreadDpiAwarenessContext =
         unsafe extern "system" fn(value: DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
@@ -452,6 +564,58 @@ mod tests {
         fn drop(&mut self) {
             unsafe { (self.set)(self.previous) };
         }
+    }
+
+    /// A minimized window is placed where it is restored to: its normal placement moves, in screen
+    /// coordinates, and it stays minimized and hidden, a tool window too (whose placement is in
+    /// screen coordinates).
+    #[test]
+    fn a_minimized_window_is_placed_where_it_is_restored_to() {
+        for ex_style in [0, WS_EX_TOOLWINDOW] {
+            let hwnd = hidden_window(WS_OVERLAPPEDWINDOW | WS_MINIMIZE, ex_style);
+            assert!(unsafe { IsIconic(hwnd) } != 0, "precondition: minimized ({ex_style:#x})");
+            let before = normal_window_rect(hwnd).unwrap();
+            assert_eq!((before.left, before.top), (100, 100), "created there ({ex_style:#x})");
+
+            // The premise: a plain move of a minimized window leaves where it is restored to.
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            unsafe { SetWindowPos(hwnd, ptr::null_mut(), 300, 200, 0, 0, flags) };
+            let moved = normal_window_rect(hwnd).unwrap();
+            assert_eq!(
+                (moved.left, moved.top),
+                (100, 100),
+                "SetWindowPos keeps the normal placement"
+            );
+
+            set_normal_window_position(hwnd, 300, 200).unwrap();
+
+            let after = normal_window_rect(hwnd).unwrap();
+            assert_eq!((after.left, after.top), (300, 200), "moved ({ex_style:#x})");
+            assert_eq!(
+                (after.right - after.left, after.bottom - after.top),
+                (before.right - before.left, before.bottom - before.top),
+                "its size kept ({ex_style:#x})"
+            );
+            assert!(unsafe { IsIconic(hwnd) } != 0, "still minimized ({ex_style:#x})");
+            assert!(unsafe { IsWindowVisible(hwnd) } == 0, "still hidden ({ex_style:#x})");
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
+    /// A window neither minimized nor maximized moves as it is: its normal placement is where it
+    /// is.
+    #[test]
+    fn a_normal_window_moves_where_it_is() {
+        let hwnd = hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        let rect = normal_window_rect(hwnd).unwrap();
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut window) };
+        assert_eq!(
+            (rect.left, rect.top),
+            (window.left, window.top),
+            "its normal placement is its rectangle"
+        );
+        unsafe { DestroyWindow(hwnd) };
     }
 
     /// A hidden top-level window of `style` and `ex_style`, of the predefined `STATIC` class, so
