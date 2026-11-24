@@ -896,7 +896,10 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     /// ## Platform-specific
     ///
     /// - **Windows:** The window's rectangle includes the frame's invisible resize borders, so the
-    ///   offset does too, as [`outer_position`] does.
+    ///   offset does too, as [`outer_position`] does. While the window is minimized, the offset is
+    ///   the one the window last had while neither minimized nor maximized: its normal frame's, at
+    ///   the normal placement [`outer_position`] reads. Before the window has had a normal frame,
+    ///   it is the offset in the window's current rectangle.
     ///
     /// [`outer_position`]: Self::outer_position
     fn surface_position(&self) -> PhysicalPosition<i32>;
@@ -919,6 +922,8 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     /// ## Platform-specific
     ///
     /// - **Web:** Returns the top-left coordinates relative to the viewport.
+    /// - **Windows:** While the window is minimized, its normal placement (where it is restored to,
+    ///   unless it returns maximized), as opposed to where the system parks it.
     /// - **Android:** Always returns [`RequestError::NotSupported`].
     /// - **Wayland:** For a top-level window this always returns [`RequestError::NotSupported`],
     ///   since the compositor does not report absolute positions. For a [`WindowType::Popup`] the
@@ -949,6 +954,14 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   system.
     /// - **Web:** Sets the top-left coordinates relative to the viewport. Doesn't account for CSS
     ///   [`transform`].
+    /// - **Windows:** While the window is minimized, sets where it is restored to (its normal
+    ///   placement) and un-maximizes that too: a window minimized from maximized is restored
+    ///   normal, at the position. The window stays minimized, and is not activated. Applied on the
+    ///   event loop's thread: called there, at once, ahead of what other threads have queued for
+    ///   the window; called from another thread, queued without blocking the caller, after what was
+    ///   queued before it, and [`Window::outer_position`] reads the old position until it has run.
+    ///   [`Window::request_surface_size`] resizes from the calling thread, in no documented order
+    ///   against a queued move.
     /// - **X11:** With `WindowAttributesX11::with_static_gravity`, and on Enlightenment and FVWM,
     ///   the window manager reads the position as the client window's, so winit adds the client
     ///   window's offset in the frame as it last read it (`surface_position`): the position names

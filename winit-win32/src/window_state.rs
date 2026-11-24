@@ -39,6 +39,10 @@ pub(crate) struct WindowState {
 
     /// The last known size of the window surface
     pub surface_size: PhysicalSize<u32>,
+    /// The window's `surface_position` when it was last moved or sized while neither minimized
+    /// nor maximized: the inset of its normal frame, at the normal placement a minimized window's
+    /// `outer_position` reads.
+    pub restored_surface_position: Option<(i32, i32)>,
 
     pub surface_resize_increments: Option<Size>,
 
@@ -209,6 +213,7 @@ impl WindowState {
             max_size: attributes.max_surface_size,
 
             surface_size: PhysicalSize::default(),
+            restored_surface_position: None,
 
             surface_resize_increments: attributes.surface_resize_increments,
 
@@ -623,6 +628,15 @@ impl CursorFlags {
     }
 }
 
+/// Whether a `WM_WINDOWPOSCHANGED` with these `WINDOWPOS` flags can have changed the window's frame
+/// inset (the distance from its outer frame to its client area): a size change, or a frame change
+/// (`SWP_FRAMECHANGED`, after a style change). The inset is computed at `WM_NCCALCSIZE`, which "is
+/// sent only when the window's size is being changed" unless `SWP_FRAMECHANGED` is given; a move,
+/// a z-order change or an activation alone leaves it.
+pub(crate) fn frame_may_have_changed(flags: u32) -> bool {
+    flags & SWP_NOSIZE == 0 || flags & SWP_FRAMECHANGED != 0
+}
+
 /// The size type the window is in now — what a `WM_SIZE` sent for it now would carry — from
 /// whether it is iconic and zoomed (`IsIconic`, `IsZoomed`): read after the application has
 /// handled a `WM_SIZE`, which may have minimized or maximized the window, so that the state
@@ -761,6 +775,17 @@ mod tests {
         // A window to activate.
         assert_eq!(show_command(false, true), SW_SHOW);
         assert_eq!(show_command(true, true), SW_SHOW);
+    }
+
+    #[test]
+    fn only_a_size_or_frame_change_can_change_the_frame_inset() {
+        // A move, a z-order change, an activation: no size change, no frame change.
+        assert!(!frame_may_have_changed(SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+        assert!(!frame_may_have_changed(SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE));
+        assert!(!frame_may_have_changed(SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER));
+        // A resize, and a frame change at any size.
+        assert!(frame_may_have_changed(SWP_NOMOVE | SWP_NOZORDER));
+        assert!(frame_may_have_changed(SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED));
     }
 
     #[test]

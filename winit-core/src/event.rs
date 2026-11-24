@@ -68,6 +68,9 @@ pub enum WindowEvent {
     ///
     /// ## Platform-specific
     ///
+    /// - **Windows:** Not sent while the window is minimized: its position is where it is restored
+    ///   to ([`Window::outer_position`]), which the system's move of a minimized window does not
+    ///   change.
     /// - **iOS / Android / Web / Wayland:** Unsupported.
     Moved(PhysicalPosition<i32>),
 

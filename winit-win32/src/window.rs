@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWLP_HINSTANCE, GetAncestor, GetCursorPos, GetForegroundWindow, GetParent, GetPropW,
     GetSystemMenu, GetSystemMetrics, GetWindow, GetWindowPlacement, GetWindowTextLengthW,
     GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE, MF_BYCOMMAND,
+    HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE, MF_BYCOMMAND,
     MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE, PeekMessageW, PostMessageW,
     RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
     SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -609,6 +609,14 @@ impl CoreWindow for Window {
     fn pre_present_notify(&self) {}
 
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, RequestError> {
+        // A minimized window is where it is restored to.
+        if unsafe { IsIconic(self.hwnd()) } != 0 {
+            let rect = util::normal_window_rect(self.hwnd())
+                .map_err(|err| RequestError::from(os_error!(err)))?;
+            return Ok(
+                self.translate_outer_position_to_parent(PhysicalPosition::new(rect.left, rect.top))
+            );
+        }
         util::WindowArea::Outer
             .get_rect(self.hwnd())
             .map(|rect| {
@@ -622,6 +630,12 @@ impl CoreWindow for Window {
     }
 
     fn surface_position(&self) -> PhysicalPosition<i32> {
+        // A minimized window's frame is the one it is restored with.
+        if unsafe { IsIconic(self.hwnd()) } != 0
+            && let Some(inset) = self.window_state_lock().restored_surface_position
+        {
+            return PhysicalPosition::from(inset);
+        }
         util::surface_position(self.hwnd()).map(PhysicalPosition::from).expect(
             "Unexpected GetWindowInfo failure; please report this error to rust-windowing/winit",
         )
@@ -632,25 +646,42 @@ impl CoreWindow for Window {
 
         let window_state = Arc::clone(&self.window_state);
         let window = self.window;
+        // Decided and applied on the window's thread: at once when called there, ahead of what
+        // other threads queued; else queued after any minimize or restore queued before it, and
+        // without blocking the caller on the window's thread (`SetWindowPlacement`).
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
-            WindowState::set_window_flags(window_state.lock().unwrap(), window.hwnd(), |f| {
+            let hwnd = window.hwnd();
+            // A minimized window is placed where it is restored to, restored normal, and stays
+            // minimized: no `ShowWindow`, which the flag's change would make.
+            if unsafe { IsIconic(hwnd) } != 0 {
+                window_state
+                    .lock()
+                    .unwrap()
+                    .set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, false));
+                let _ = util::set_normal_window_position(hwnd, position.x, position.y);
+                // The window now returns to normal: report its state, whose maximized flag a
+                // window minimized from maximized loses here ([`util::restores_maximized`]).
+                unsafe { SendMessageW(hwnd, event_loop::REPORT_STATE_MSG_ID.get(), 0, 0) };
+                return;
+            }
+
+            WindowState::set_window_flags(window_state.lock().unwrap(), hwnd, |f| {
                 f.set(WindowFlags::MAXIMIZED, false)
             });
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    position.x,
+                    position.y,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                InvalidateRgn(hwnd, ptr::null_mut(), false.into());
+            }
         });
-
-        unsafe {
-            SetWindowPos(
-                self.hwnd(),
-                ptr::null_mut(),
-                position.x,
-                position.y,
-                0,
-                0,
-                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            InvalidateRgn(self.hwnd(), ptr::null_mut(), false.into());
-        }
     }
 
     fn surface_size(&self) -> PhysicalSize<u32> {
