@@ -442,6 +442,9 @@ impl ApplicationHandler for Application {
             WindowEvent::Occluded(occluded) => {
                 window.set_occluded(occluded);
             },
+            WindowEvent::StateChanged(state) => {
+                info!("Window={window_id:?} changed state to {state:?}");
+            },
             WindowEvent::CloseRequested => {
                 info!("Closing Window={window_id:?}");
                 self.windows.remove(&window_id);
