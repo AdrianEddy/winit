@@ -56,6 +56,8 @@ use crate::{Selection, XlibErrorHook, ffi, xsettings};
 pub(crate) const ALL_DEVICES: u16 = 0;
 pub(crate) const ALL_MASTER_DEVICES: u16 = 1;
 pub(crate) const ICONIC_STATE: u32 = 3;
+// `WM_STATE`'s `WithdrawnState` (ICCCM, section 4.1.3.1).
+pub(crate) const WITHDRAWN_STATE: u32 = 0;
 
 /// The underlying x11rb connection that we are using.
 type X11rbConnection = x11rb::xcb_ffi::XCBConnection;

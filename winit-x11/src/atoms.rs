@@ -34,7 +34,6 @@ macro_rules! atom_manager {
 
 atom_manager! {
     // General Use Atoms
-    CARD32,
     STRING,
     UTF8_STRING,
     WM_CHANGE_STATE,

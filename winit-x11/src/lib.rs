@@ -241,17 +241,22 @@ impl WindowAttributesX11 {
     /// configure requests by the same gravity (section 4.1.5), so it asks for the client window at
     /// the position plus the client window's offset in the frame as winit last read it, the offset
     /// [`Window::surface_position`](winit_core::window::Window::surface_position) answers (from
-    /// `_NET_FRAME_EXTENTS`, or a heuristic where the window manager sets none). Where that is not
-    /// the frame the window has, the frame lands off the position by the difference, and where it
-    /// reads zero the position names the client window's top-left:
+    /// `_NET_FRAME_EXTENTS`, or a heuristic where the window manager does not list
+    /// `_NET_FRAME_EXTENTS` in `_NET_SUPPORTED` or has not set it on the window). Where that is
+    /// not the frame the window has, the frame lands off the position by the difference, and where
+    /// it reads zero the position names the client window's top-left:
     /// - before the window manager has framed the window, as it sets no extents until then;
     /// - right after the window's decorations, maximized or fullscreen state change, where winit
-    ///   reads the extents again before the window manager has answered;
+    ///   reads the extents again before the window manager has answered, until the window manager
+    ///   sets `_NET_FRAME_EXTENTS`;
     /// - where winit's heuristic zeroes the extents the window manager reports, for a window it
     ///   finds not nested in a frame (rust-windowing/winit#4445);
     /// - where the heuristic finds the window not nested but bordered, as a window manager that
     ///   does not reparent its windows draws a border on the client window itself (xmonad, dwm), a
-    ///   border `outer_position` leaves out too.
+    ///   border `outer_position` leaves out too, while `outer_size` includes it. A window manager
+    ///   that applies a request as the window's own position and ignores gravity (dwm) puts the
+    ///   border's outer corner there, so the client window lands one border in, and writing back
+    ///   the position read moves the window by the border.
     ///
     /// [`Window::outer_position`](winit_core::window::Window::outer_position),
     /// [`Window::surface_position`](winit_core::window::Window::surface_position) and

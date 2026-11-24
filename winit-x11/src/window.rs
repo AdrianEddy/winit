@@ -22,7 +22,7 @@ use winit_core::monitor::{
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest as CoreImeRequest, ImeRequestError,
     ResizeDirection, Theme, UserAttentionType, Window as CoreWindow, WindowAttributes,
-    WindowButtons, WindowId, WindowLevel,
+    WindowButtons, WindowId, WindowLevel, WindowState,
 };
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
@@ -36,12 +36,12 @@ use crate::atoms::{
     _NET_WM_PID, _NET_WM_PING, _NET_WM_STATE, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
     _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_MAXIMIZED_HORZ,
     _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_SYNC_REQUEST, _NET_WM_SYNC_REQUEST_COUNTER,
-    _NET_WM_WINDOW_TYPE, _XEMBED, AtomName, CARD32, UTF8_STRING, WM_CHANGE_STATE,
-    WM_CLIENT_MACHINE, WM_DELETE_WINDOW, WM_PROTOCOLS, WM_STATE, XdndAware,
+    _NET_WM_WINDOW_TYPE, _XEMBED, AtomName, UTF8_STRING, WM_CHANGE_STATE, WM_CLIENT_MACHINE,
+    WM_DELETE_WINDOW, WM_PROTOCOLS, WM_STATE, XdndAware,
 };
 use crate::event_loop::{
     ALL_MASTER_DEVICES, ActivationItem, ActiveEventLoop, CookieResultExt, ICONIC_STATE, VoidCookie,
-    WakeSender, X11Error, xinput_fp1616_to_float,
+    WITHDRAWN_STATE, WakeSender, X11Error, xinput_fp1616_to_float,
 };
 use crate::ime::{ImeRequest, ImeSender};
 use crate::monitor::MonitorHandle as X11MonitorHandle;
@@ -383,6 +383,10 @@ pub struct SharedState {
     pub has_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
+    // Whether `WM_STATE` was `IconicState` when last read; kept while the window is withdrawn.
+    pub iconic: bool,
+    // The state last sent in `WindowEvent::StateChanged`.
+    pub reported_state: WindowState,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -422,6 +426,8 @@ impl SharedState {
             base_size: None,
             has_focus: false,
             cursor_hittest: None,
+            iconic: false,
+            reported_state: WindowState::empty(),
         })
     }
 }
@@ -1147,11 +1153,23 @@ impl UnownedWindow {
                         .expect("failed to set video mode");
                 }
 
-                let window_position = self.position_for_request();
-                self.shared_state_lock().restore_position = Some(window_position);
-                let monitor_origin: (i32, i32) = monitor.position;
-                self.set_position_inner(monitor_origin.0, monitor_origin.1)
-                    .expect_then_ignore_error("Failed to set window position");
+                // A window the window manager has fullscreen already is where its fullscreen put
+                // it, not where to restore it to: the window manager "is responsible for restoring
+                // the original geometry after a switch from fullscreen back to normal window"
+                // (EWMH, `_NET_WM_STATE_FULLSCREEN`). Such a window keeps the position saved
+                // before, if any, and is moved only to go to another monitor.
+                let already_fullscreen =
+                    self.window_manager_state().contains(WindowState::FULLSCREEN);
+                let other_monitor = *monitor != self.shared_state_lock().last_monitor;
+                if !already_fullscreen {
+                    let window_position = self.position_for_request();
+                    self.shared_state_lock().restore_position = Some(window_position);
+                }
+                if !already_fullscreen || other_monitor {
+                    let monitor_origin: (i32, i32) = monitor.position;
+                    self.set_position_inner(monitor_origin.0, monitor_origin.1)
+                        .expect_then_ignore_error("Failed to set window position");
+                }
                 self.set_fullscreen_hint(true).map(Some)
             },
         }
@@ -1208,23 +1226,133 @@ impl UnownedWindow {
         Some(self.xconn.primary_monitor().expect("Failed to get primary monitor"))
     }
 
+    /// The window's state after a change of its `property`, `WM_STATE` or `_NET_WM_STATE`, or
+    /// `None` where that is the state last reported. The change is the window manager's, or the
+    /// `_NET_WM_STATE_FULLSCREEN` winit writes before a map ([`Self::set_visible`]), read back
+    /// before the window manager has mapped the window.
+    ///
+    /// Minimized while `WM_STATE` is `IconicState` (ICCCM, section 4.1.3.1), or `WithdrawnState`
+    /// after it, and `_NET_WM_STATE` has `_NET_WM_STATE_HIDDEN` where the window manager supports
+    /// it ("minimized windows should be in the _NET_WM_STATE_HIDDEN state", EWMH); maximized with
+    /// both `_NET_WM_STATE_MAXIMIZED_HORZ` and `_NET_WM_STATE_MAXIMIZED_VERT`; fullscreen with
+    /// `_NET_WM_STATE_FULLSCREEN`.
+    ///
+    /// When the reported fullscreen flag changes, winit's record of the window's fullscreen
+    /// ([`Self::fullscreen`]) follows the window manager ([`fullscreen_record_after`]), which
+    /// "MUST keep this property updated to reflect the current state of the window" (EWMH,
+    /// `_NET_WM_STATE`): a fullscreen the window manager left on its own is cleared, the desktop's
+    /// video mode restored if it was exclusive, and one it made on its own is recorded as
+    /// borderless on the window's monitor, unless winit holds a request to enter fullscreen, which
+    /// the window's first `VisibilityNotify` applies with the monitor it names. So
+    /// `set_fullscreen`, which does nothing for a request equal to the record, acts again on what
+    /// the window manager did.
+    ///
+    /// The only writer of the iconic state: the getters read `WM_STATE` without storing it.
+    pub(crate) fn state_after_property_change(
+        &self,
+        property: xproto::Atom,
+    ) -> Option<WindowState> {
+        let was_iconic = self.shared_state_lock().iconic;
+        let iconic = if property == self.xconn.atoms()[WM_STATE] {
+            self.iconic_from_wm_state(was_iconic)
+        } else {
+            was_iconic
+        };
+        let state = self.state_from_net_wm_state(iconic);
+        let mut shared_state = self.shared_state_lock();
+        shared_state.iconic = iconic;
+        if state == shared_state.reported_state {
+            return None;
+        }
+        let fullscreen_was = shared_state.reported_state.contains(WindowState::FULLSCREEN);
+        shared_state.reported_state = state;
+        match fullscreen_record_after(
+            fullscreen_was,
+            state.contains(WindowState::FULLSCREEN),
+            shared_state.fullscreen.is_some(),
+            matches!(shared_state.desired_fullscreen, Some(Some(_))),
+        ) {
+            FullscreenRecord::Keep => (),
+            FullscreenRecord::Clear => {
+                let left = shared_state.fullscreen.take();
+                // The window manager puts the window back itself: nothing for winit to restore.
+                shared_state.restore_position = None;
+                let video_mode = match left {
+                    Some(Fullscreen::Exclusive(..)) => shared_state.desktop_video_mode.take(),
+                    _ => None,
+                };
+                drop(shared_state);
+                if let Some((monitor_id, mode_id)) = video_mode {
+                    self.xconn
+                        .set_crtc_config(monitor_id, mode_id)
+                        .expect("failed to restore desktop video mode");
+                }
+            },
+            FullscreenRecord::Borderless => {
+                let monitor = CoreMonitorHandle(Arc::new(shared_state.last_monitor.clone()));
+                shared_state.fullscreen = Some(Fullscreen::Borderless(Some(monitor)));
+            },
+        }
+        Some(state)
+    }
+
+    /// The window's state as the window manager has it now, by the rules
+    /// [`Self::state_after_property_change`] reports it with: `WM_STATE` and `_NET_WM_STATE`
+    /// read now. What the getters answer, so that they agree with `WindowEvent::StateChanged`.
+    ///
+    /// Stores nothing: a getter may run on any thread, and an older reply stored after the event
+    /// path's newer one would hide a minimize from the next event.
+    fn window_manager_state(&self) -> WindowState {
+        let was_iconic = self.shared_state_lock().iconic;
+        self.state_from_net_wm_state(self.iconic_from_wm_state(was_iconic))
+    }
+
+    /// Whether the window is iconic, from its `WM_STATE` read now, given whether it was. ICCCM,
+    /// section 4.1.3.1: the property's type is `WM_STATE` and its first field the state. A window
+    /// is withdrawn from the iconic state as from the normal one, so a withdrawn window stays as it
+    /// was. An absent property changes nothing.
+    fn iconic_from_wm_state(&self, was_iconic: bool) -> bool {
+        let atoms = self.xconn.atoms();
+        match self.xconn.get_property::<u32>(self.xwindow, atoms[WM_STATE], atoms[WM_STATE]) {
+            Ok(fields) => match fields.first() {
+                Some(&state) => state == ICONIC_STATE || (state == WITHDRAWN_STATE && was_iconic),
+                None => was_iconic,
+            },
+            Err(_) => was_iconic,
+        }
+    }
+
+    /// The state from `_NET_WM_STATE`, read now, and whether the window is iconic.
+    fn state_from_net_wm_state(&self, iconic: bool) -> WindowState {
+        let atoms = self.xconn.atoms();
+        let net_wm_state: Vec<xproto::Atom> = self
+            .xconn
+            .get_property(
+                self.xwindow,
+                atoms[_NET_WM_STATE],
+                xproto::Atom::from(xproto::AtomEnum::ATOM),
+            )
+            .unwrap_or_default();
+        let has = |name: AtomName| net_wm_state.contains(&atoms[name]);
+        state_from_window_manager(
+            iconic,
+            util::hint_is_supported(atoms[_NET_WM_STATE_HIDDEN]),
+            has(_NET_WM_STATE_HIDDEN),
+            has(_NET_WM_STATE_MAXIMIZED_HORZ) && has(_NET_WM_STATE_MAXIMIZED_VERT),
+            has(_NET_WM_STATE_FULLSCREEN),
+        )
+    }
+
+    /// Drop the cached frame extents: the window manager changed `_NET_FRAME_EXTENTS`.
+    pub(crate) fn frame_extents_changed(&self) {
+        self.invalidate_cached_frame_extents();
+    }
+
+    /// Whether the window is minimized, by the rule `WindowEvent::StateChanged` reports it with
+    /// ([`Self::window_manager_state`]).
     #[inline]
     pub fn is_minimized(&self) -> Option<bool> {
-        let atoms = self.xconn.atoms();
-        let state_atom = atoms[_NET_WM_STATE];
-        let state = self.xconn.get_property(
-            self.xwindow,
-            state_atom,
-            xproto::Atom::from(xproto::AtomEnum::ATOM),
-        );
-        let hidden_atom = atoms[_NET_WM_STATE_HIDDEN];
-
-        Some(match state {
-            Ok(atoms) => {
-                atoms.iter().any(|atom: &xproto::Atom| *atom as xproto::Atom == hidden_atom)
-            },
-            _ => false,
-        })
+        Some(self.window_manager_state().contains(WindowState::MINIMIZED))
     }
 
     /// Refresh the API for the given monitor.
@@ -1476,6 +1604,21 @@ impl UnownedWindow {
         }
 
         if visible {
+            // "The Window Manager SHOULD honor _NET_WM_STATE whenever a withdrawn window requests
+            // to be mapped" (EWMH, `_NET_WM_STATE`): a window to be fullscreen, by a request held
+            // while it was hidden or by winit's record, asks for it there before the map, so that
+            // a window manager that honours this maps it fullscreen, also where it removed the
+            // property when it withdrew the window. Only where the window manager lists
+            // `_NET_WM_STATE_FULLSCREEN` in `_NET_SUPPORTED`, the hints it supports: nothing else
+            // would honour the write or remove it, and its read-back would report a fullscreen
+            // that never happens.
+            let fullscreen = match &shared_state.desired_fullscreen {
+                Some(held) => held.is_some(),
+                None => shared_state.fullscreen.is_some(),
+            };
+            if fullscreen && util::hint_is_supported(self.xconn.atoms()[_NET_WM_STATE_FULLSCREEN]) {
+                self.ask_fullscreen_before_map();
+            }
             self.xconn
                 .xcb_connection()
                 .map_window(self.xwindow)
@@ -1502,6 +1645,28 @@ impl UnownedWindow {
     #[inline]
     pub fn is_visible(&self) -> Option<bool> {
         Some(self.shared_state_lock().visibility == Visibility::Yes)
+    }
+
+    /// Adds `_NET_WM_STATE_FULLSCREEN` to the `_NET_WM_STATE` of the window about to be mapped,
+    /// keeping what the property holds ([`net_wm_state_with`]).
+    fn ask_fullscreen_before_map(&self) {
+        let atoms = self.xconn.atoms();
+        let atom_type = xproto::Atom::from(xproto::AtomEnum::ATOM);
+        let state: Vec<xproto::Atom> = self
+            .xconn
+            .get_property(self.xwindow, atoms[_NET_WM_STATE], atom_type)
+            .unwrap_or_default();
+        if let Some(state) = net_wm_state_with(&state, atoms[_NET_WM_STATE_FULLSCREEN]) {
+            self.xconn
+                .change_property(
+                    self.xwindow,
+                    atoms[_NET_WM_STATE],
+                    atom_type,
+                    xproto::PropMode::REPLACE,
+                    &state,
+                )
+                .expect_then_ignore_error("Failed to set `_NET_WM_STATE`");
+        }
     }
 
     fn update_cached_frame_extents(&self) {
@@ -2195,15 +2360,9 @@ impl UnownedWindow {
     #[inline]
     pub fn focus_window(&self) {
         let atoms = self.xconn.atoms();
-        let state_atom = atoms[WM_STATE];
-        let state_type_atom = atoms[CARD32];
-        let is_minimized = if let Ok(state) =
-            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
-        {
-            state.contains(&ICONIC_STATE)
-        } else {
-            false
-        };
+        // By the rule `WindowEvent::StateChanged` reports a minimize with (`WM_STATE` read with
+        // its own type, ICCCM section 4.1.3.1, and `_NET_WM_STATE_HIDDEN`).
+        let is_minimized = self.is_minimized() == Some(true);
         let is_visible = match self.shared_state_lock().visibility {
             Visibility::Yes => true,
             Visibility::YesWait | Visibility::No => false,
@@ -2345,5 +2504,156 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+/// The window's state from what the window manager has set, the rule `WindowEvent::StateChanged`
+/// reports it by: minimized while iconic (`WM_STATE`'s `IconicState`, or `WithdrawnState` after it,
+/// ICCCM section 4.1.3.1) and, where the window manager supports `_NET_WM_STATE_HIDDEN`, hidden
+/// ("minimized windows should be in the _NET_WM_STATE_HIDDEN state", EWMH); maximized with both
+/// `_NET_WM_STATE_MAXIMIZED_HORZ` and `_NET_WM_STATE_MAXIMIZED_VERT`; fullscreen with
+/// `_NET_WM_STATE_FULLSCREEN`.
+fn state_from_window_manager(
+    iconic: bool,
+    hidden_supported: bool,
+    hidden: bool,
+    maximized: bool,
+    fullscreen: bool,
+) -> WindowState {
+    let mut state = WindowState::empty();
+    if iconic && (!hidden_supported || hidden) {
+        state |= WindowState::MINIMIZED;
+    }
+    if fullscreen {
+        state |= WindowState::FULLSCREEN;
+    }
+    if maximized {
+        state |= WindowState::MAXIMIZED;
+    }
+    state
+}
+
+/// What winit's record of the window's fullscreen does when the state the window manager reports
+/// changes.
+#[derive(Debug, PartialEq, Eq)]
+enum FullscreenRecord {
+    /// Stays as it is.
+    Keep,
+    /// The window manager left fullscreen on its own: the record is cleared.
+    Clear,
+    /// The window manager made the window fullscreen on its own, with no request of winit's to
+    /// enter it held: borderless on its monitor.
+    Borderless,
+}
+
+/// The rule [`UnownedWindow::state_after_property_change`] keeps winit's fullscreen record by: it
+/// follows the window manager only when the reported fullscreen flag changes. A report that
+/// changes another flag leaves a request the window manager has not applied yet as it is, and so
+/// does the window manager applying winit's own request. A report on a withdrawn window counts as
+/// any other: a window manager that rewrites `_NET_WM_STATE` without `_NET_WM_STATE_FULLSCREEN`
+/// when it withdraws the window has taken it out of fullscreen. One that removes the property, as
+/// it "should" (EWMH, `_NET_WM_STATE`), reports nothing, as a removal is not read; the record then
+/// stays, and [`UnownedWindow::set_visible`] asks for it again before the window's next map. A
+/// fullscreen reported while winit holds a request to enter fullscreen (`enter_held`) is that
+/// request's own `_NET_WM_STATE_FULLSCREEN`, written before the map and read back, or the window
+/// manager granting it: the record waits for the request, which the window's first
+/// `VisibilityNotify` applies with the monitor it names. A held request to leave does not wait:
+/// a window manager that kept the property maps the window fullscreen on its own, and the leave
+/// acts on that.
+fn fullscreen_record_after(
+    reported_was: bool,
+    reported_is: bool,
+    recorded: bool,
+    enter_held: bool,
+) -> FullscreenRecord {
+    match (reported_was, reported_is) {
+        (true, false) if recorded => FullscreenRecord::Clear,
+        (false, true) if !recorded && !enter_held => FullscreenRecord::Borderless,
+        _ => FullscreenRecord::Keep,
+    }
+}
+
+/// A withdrawn window's `_NET_WM_STATE` with `atom` added, or `None` where it is there already.
+/// The atoms already there stay: another client may have set them.
+fn net_wm_state_with(state: &[xproto::Atom], atom: xproto::Atom) -> Option<Vec<xproto::Atom>> {
+    if state.contains(&atom) {
+        return None;
+    }
+    let mut state = state.to_vec();
+    state.push(atom);
+    Some(state)
+}
+
+#[cfg(test)]
+mod fullscreen_record_tests {
+    use super::*;
+
+    #[test]
+    fn the_record_follows_a_fullscreen_the_window_manager_enters_or_leaves_on_its_own() {
+        // Left on its own while winit's record holds a fullscreen: cleared, so that a request
+        // for fullscreen is no longer taken as already granted.
+        assert_eq!(fullscreen_record_after(true, false, true, false), FullscreenRecord::Clear);
+        // Entered on its own while winit's record holds none: recorded, so that a request to
+        // leave is acted on.
+        assert_eq!(
+            fullscreen_record_after(false, true, false, false),
+            FullscreenRecord::Borderless
+        );
+    }
+
+    #[test]
+    fn the_record_keeps_winit_s_own_requests() {
+        // The window manager applies a request to enter, or to leave.
+        assert_eq!(fullscreen_record_after(false, true, true, false), FullscreenRecord::Keep);
+        assert_eq!(fullscreen_record_after(true, false, false, false), FullscreenRecord::Keep);
+        // Another flag changes while a request is not yet applied (fullscreen asked, not yet
+        // reported; leave asked, still reported): the pending request stays.
+        assert_eq!(fullscreen_record_after(false, false, true, false), FullscreenRecord::Keep);
+        assert_eq!(fullscreen_record_after(true, true, false, false), FullscreenRecord::Keep);
+        assert_eq!(fullscreen_record_after(true, true, true, false), FullscreenRecord::Keep);
+        assert_eq!(fullscreen_record_after(false, false, false, false), FullscreenRecord::Keep);
+    }
+
+    #[test]
+    fn the_record_waits_for_a_held_request_to_enter_fullscreen() {
+        // Fullscreen reported while a request to enter it is held: the request's own
+        // `_NET_WM_STATE_FULLSCREEN`, written before the map and read back, or the window manager
+        // granting it. The record waits for the request and the monitor it names.
+        assert_eq!(fullscreen_record_after(false, true, false, true), FullscreenRecord::Keep);
+        // Left while a request to enter is held: cleared all the same.
+        assert_eq!(fullscreen_record_after(true, false, true, true), FullscreenRecord::Clear);
+    }
+
+    #[test]
+    fn the_fullscreen_asked_before_the_map_keeps_the_other_states() {
+        let (above, sticky, fullscreen) = (1, 2, 3);
+        assert_eq!(net_wm_state_with(&[], fullscreen), Some(vec![fullscreen]));
+        assert_eq!(
+            net_wm_state_with(&[above, sticky], fullscreen),
+            Some(vec![above, sticky, fullscreen])
+        );
+        // Asked for already: nothing to write.
+        assert_eq!(net_wm_state_with(&[above, fullscreen], fullscreen), None);
+    }
+}
+
+#[cfg(test)]
+mod window_manager_state_tests {
+    use super::*;
+
+    #[test]
+    fn minimized_is_iconic_and_hidden_where_the_window_manager_supports_hidden() {
+        let min = WindowState::MINIMIZED;
+        let none = WindowState::empty();
+        // Iconic and hidden, or iconic where hidden is not supported.
+        assert_eq!(state_from_window_manager(true, true, true, false, false), min);
+        assert_eq!(state_from_window_manager(true, false, false, false, false), min);
+        // Iconic without hidden: another desktop's window (Mutter). Hidden without iconic: a
+        // hidden tab (i3). Neither is minimized.
+        assert_eq!(state_from_window_manager(true, true, false, false, false), none);
+        assert_eq!(state_from_window_manager(false, true, true, false, false), none);
+        // Maximized and fullscreen, beside minimized.
+        let all = WindowState::MINIMIZED | WindowState::MAXIMIZED | WindowState::FULLSCREEN;
+        assert_eq!(state_from_window_manager(true, true, true, true, true), all);
     }
 }
