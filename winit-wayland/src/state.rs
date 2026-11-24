@@ -499,6 +499,7 @@ impl WindowHandler for WinitState {
             .lock()
             .unwrap()
             .configure_window(configure, &self.shm, &self.subcompositor_state);
+        self.window_compositor_updates[index].configured = true;
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
@@ -712,13 +713,22 @@ pub struct WindowCompositorUpdate {
     /// New scale factor.
     pub scale_changed: bool,
 
+    /// A configure arrived, which may change the window's state.
+    pub configured: bool,
+
     /// Close the window.
     pub close_window: bool,
 }
 
 impl WindowCompositorUpdate {
     fn new(window_id: WindowId) -> Self {
-        Self { window_id, resized: false, scale_changed: false, close_window: false }
+        Self {
+            window_id,
+            resized: false,
+            scale_changed: false,
+            configured: false,
+            close_window: false,
+        }
     }
 }
 

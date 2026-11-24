@@ -26,7 +26,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel;
 use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use winit_core::error::{NotSupportedError, RequestError};
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
-use winit_core::window::{ResizeDirection, Theme, WindowId};
+use winit_core::window::{ResizeDirection, Theme, WindowId, WindowState as SystemState};
 
 use crate::event_loop::OwnedDisplayHandle;
 use crate::seat::{ImeWindow, PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
@@ -194,6 +194,9 @@ pub struct WindowState {
 
     /// The event loop's monitors, the only outputs `current_monitor` names.
     monitors: Arc<Mutex<Vec<output::MonitorHandle>>>,
+
+    /// The state last sent in `WindowEvent::StateChanged`.
+    reported_state: SystemState,
 }
 
 impl WindowState {
@@ -274,6 +277,7 @@ impl WindowState {
             children: Default::default(),
             parent,
             monitors: winit_state.monitors.clone(),
+            reported_state: SystemState::empty(),
         };
 
         // The surface takes the window's scale before its first buffer is attached. A newly
@@ -579,6 +583,27 @@ impl WindowState {
             },
             None => xdg_toplevel.unset_fullscreen(),
         }
+    }
+
+    /// The window's state as its last configure has it, if it differs from the state last
+    /// reported: maximized and fullscreen as the compositor configured them. The protocol has no
+    /// minimized state: a client asks for it (`xdg_toplevel.set_minimized`) and is not told of it.
+    pub(crate) fn take_state_change(&mut self) -> Option<SystemState> {
+        let WindowType::Window { last_configure: Some(configure), .. } = &self.window else {
+            return None;
+        };
+        let mut state = SystemState::empty();
+        if configure.is_maximized() {
+            state |= SystemState::MAXIMIZED;
+        }
+        if configure.is_fullscreen() {
+            state |= SystemState::FULLSCREEN;
+        }
+        if state == self.reported_state {
+            return None;
+        }
+        self.reported_state = state;
+        Some(state)
     }
 
     pub(crate) fn is_maximized(&self) -> bool {
