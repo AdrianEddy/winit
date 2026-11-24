@@ -49,6 +49,7 @@ use objc2_foundation::{
 };
 use tracing::{debug_span, trace, warn};
 use winit_common::core_foundation::MainRunLoop;
+use winit_common::maximize;
 use winit_common::positioner::place_window;
 use winit_core::cursor::Cursor;
 use winit_core::data_transfer::DataTransferId;
@@ -59,7 +60,7 @@ use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, Monito
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest, ImeRequestError, ResizeDirection, Theme,
     UserAttentionType, WindowAttributes, WindowButtons, WindowId, WindowLevel, WindowPositioner,
-    WindowType,
+    WindowState, WindowType,
 };
 
 use super::app_state::AppState;
@@ -119,6 +120,8 @@ pub(crate) struct State {
     // or windowWillExitFullScreen and windowDidExitFullScreen.
     // We must not toggle fullscreen when this is true.
     in_fullscreen_transition: Cell<bool>,
+    /// The state last sent in `WindowEvent::StateChanged`.
+    reported_state: Cell<WindowState>,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
@@ -162,6 +165,17 @@ define_class!(
             false
         }
 
+        /// The window's standard frame, the frame `zoom:` moves a resizable window to and
+        /// `isZoomed` compares its frame with: the maximized frame (`maximized_frame`), the
+        /// frame a window that is not resizable is maximized to as well. Given here so that
+        /// `isZoomed` answers for every resizable window, borderless ones included, with no change
+        /// to the window: `is_zoomed` reads it on every move and resize.
+        #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
+        fn window_will_use_standard_frame(&self, _: &NSWindow, _default_frame: NSRect) -> NSRect {
+            let _entered = debug_span!("windowWillUseStandardFrame:defaultFrame:").entered();
+            self.maximized_frame()
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: Option<&AnyObject>) {
             let _entered = debug_span!("windowWillClose:").entered();
@@ -182,6 +196,11 @@ define_class!(
             // `windowDidMove:` isn't triggered when a move is part of a resize (e.g. dragging the
             // top or left edge), so anchored children need repositioning here too.
             self.reposition_child_windows();
+            // A resize can zoom the window or take it out of zoom. During a live resize, its
+            // end reads the state.
+            if !self.window().inLiveResize() {
+                self.report_state();
+            }
         }
 
         #[unsafe(method(windowWillStartLiveResize:))]
@@ -196,6 +215,7 @@ define_class!(
         fn window_did_end_live_resize(&self, _: Option<&AnyObject>) {
             let _entered = debug_span!("windowDidEndLiveResize:").entered();
             self.set_resize_increments_inner(NSSize::new(1., 1.));
+            self.report_state();
         }
 
         // This won't be triggered if the move was part of a resize.
@@ -204,6 +224,20 @@ define_class!(
             let _entered = debug_span!("windowDidMove:").entered();
             self.emit_move_event();
             self.reposition_child_windows();
+            // Moving a zoomed window takes it out of zoom.
+            self.report_state();
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _: Option<&AnyObject>) {
+            let _entered = debug_span!("windowDidMiniaturize:").entered();
+            self.report_state();
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _: Option<&AnyObject>) {
+            let _entered = debug_span!("windowDidDeminiaturize:").entered();
+            self.report_state();
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
@@ -314,6 +348,7 @@ define_class!(
             let _entered = debug_span!("windowDidEnterFullScreen:").entered();
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
+            self.report_state();
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
@@ -326,6 +361,7 @@ define_class!(
 
             self.restore_state_from_fullscreen();
             self.ivars().in_fullscreen_transition.set(false);
+            self.report_state();
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
@@ -362,6 +398,7 @@ define_class!(
                 };
             } else {
                 self.restore_state_from_fullscreen();
+                self.report_state();
             }
         }
 
@@ -1020,6 +1057,7 @@ impl WindowDelegate {
             fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            reported_state: Cell::new(WindowState::empty()),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
@@ -1174,6 +1212,28 @@ impl WindowDelegate {
             window.setContentSize(size);
         }
         self.view().surface_resized();
+    }
+
+    /// Send `WindowEvent::StateChanged` if the window's state differs from the state last sent:
+    /// minimized while miniaturized; fullscreen while its style mask has `FullScreen`; maximized
+    /// while zoomed and not fullscreen. Not during a fullscreen transition, whose end reads it.
+    fn report_state(&self) {
+        if self.ivars().in_fullscreen_transition.get() {
+            return;
+        }
+        let window = self.window();
+        let mut state = WindowState::empty();
+        if window.isMiniaturized() {
+            state |= WindowState::MINIMIZED;
+        }
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            state |= WindowState::FULLSCREEN;
+        } else if self.is_zoomed() {
+            state |= WindowState::MAXIMIZED;
+        }
+        if self.ivars().reported_state.replace(state) != state {
+            self.queue_event(WindowEvent::StateChanged(state));
+        }
     }
 
     fn emit_move_event(&self) {
@@ -1761,31 +1821,36 @@ impl WindowDelegate {
         self.window().setIgnoresMouseEvents(!hittest);
     }
 
+    /// Whether the window is maximized. A resizable window is maximized by AppKit's zoom, so
+    /// AppKit's `isZoomed` answers: whether its frame is its standard frame, which
+    /// `windowWillUseStandardFrame:defaultFrame:` gives every window, borderless ones included.
+    /// A window that is not resizable is maximized by `set_maximized` setting its frame to the
+    /// maximized frame, so it is maximized while its frame is that frame
+    /// (`winit_common::maximize::is_maximized`). A read only: it changes neither the style mask nor
+    /// the first responder, so it can run on every move and resize.
     pub(crate) fn is_zoomed(&self) -> bool {
-        // The temporary style mask below resizes a borderless popup's content view,
-        // which emits `SurfaceResized` on every query.
+        // A popup is never maximized.
         if self.window_type() == WindowType::Popup {
             return false;
         }
 
-        // because `isZoomed` doesn't work if the window's borderless,
-        // we make it resizable temporarily.
-        let curr_mask = self.window().styleMask();
+        let window = self.window();
+        maximize::is_maximized(
+            window.styleMask().contains(NSWindowStyleMask::Resizable),
+            || window.isZoomed(),
+            maximize_frame(window.frame()),
+            maximize_frame(self.maximized_frame()),
+        )
+    }
 
-        let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
-        let needs_temp_mask = !curr_mask.contains(required);
-        if needs_temp_mask {
-            self.set_style_mask(required);
-        }
-
-        let is_zoomed = self.window().isZoomed();
-
-        // Roll back temp styles
-        if needs_temp_mask {
-            self.set_style_mask(curr_mask);
-        }
-
-        is_zoomed
+    /// The frame a maximize gives the window: its screen's visible frame, the screen without the
+    /// menu bar and the Dock (`NSScreen.visibleFrame`), the main screen's while the window is on
+    /// none. One frame for the standard frame a resizable window's zoom uses, the frame
+    /// `set_maximized` gives a window that is not resizable, and the comparison `is_zoomed` makes.
+    fn maximized_frame(&self) -> NSRect {
+        let mtm = MainThreadMarker::from(self);
+        let screen = self.window().screen().or_else(|| NSScreen::mainScreen(mtm));
+        screen.expect("no screen found").visibleFrame()
     }
 
     fn saved_style(&self) -> NSWindowStyleMask {
@@ -1836,7 +1901,6 @@ impl WindowDelegate {
             return;
         }
 
-        let mtm = MainThreadMarker::from(self);
         let is_zoomed = self.is_zoomed();
         if is_zoomed == maximized {
             return;
@@ -1858,10 +1922,10 @@ impl WindowDelegate {
             // Just use the native zoom if resizable
             self.window().zoom(None);
         } else {
-            // if it's not resizable, we set the frame directly
+            // if it's not resizable, we set the frame directly: the maximized frame, which
+            // `is_zoomed` compares the window's frame with
             let new_rect = if maximized {
-                let screen = NSScreen::mainScreen(mtm).expect("no screen found");
-                screen.visibleFrame()
+                self.maximized_frame()
             } else {
                 self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
             };
@@ -2615,5 +2679,15 @@ fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
         warn!(?theme, "could not find appearance for theme");
         // Assume system appearance in this case
         None
+    }
+}
+
+/// A frame as `winit_common::maximize` compares it.
+fn maximize_frame(rect: NSRect) -> maximize::Frame {
+    maximize::Frame {
+        x: rect.origin.x,
+        y: rect.origin.y,
+        width: rect.size.width,
+        height: rect.size.height,
     }
 }
