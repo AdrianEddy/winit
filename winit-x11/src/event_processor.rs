@@ -1013,6 +1013,27 @@ impl EventProcessor {
         let atoms = self.target.x_connection().atoms();
         let atom = xev.atom as xproto::Atom;
 
+        // One of our windows' state changed: by the window manager, or, on a withdrawn window, by a
+        // client asking for a state at the window's map (winit asks for fullscreen there). A
+        // removal, which the window manager makes when it withdraws the window (EWMH,
+        // `_NET_WM_STATE`), reports no state.
+        if (atom == atoms[WM_STATE] || atom == atoms[_NET_WM_STATE])
+            && xev.state != xlib::PropertyDelete
+        {
+            let xwindow = xev.window as xproto::Window;
+            let state =
+                self.with_window(xwindow, |window| window.state_after_property_change(atom));
+            if let Some(Some(state)) = state {
+                app.window_event(&self.target, mkwid(xwindow), WindowEvent::StateChanged(state));
+            }
+        }
+
+        // The window manager changed one of our windows' frame extents: the cached ones are stale.
+        if atom == atoms[_NET_FRAME_EXTENTS] {
+            let xwindow = xev.window as xproto::Window;
+            self.with_window(xwindow, |window| window.frame_extents_changed());
+        }
+
         if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
             || atom == atoms[_XSETTINGS_SETTINGS]
         {
