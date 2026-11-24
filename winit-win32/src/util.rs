@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
     IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_MAXIMIZE, ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use winit_core::cursor::CursorIcon;
@@ -113,6 +114,20 @@ pub fn surface_position(hwnd: HWND) -> Result<(i32, i32), io::Error> {
     let mut info = WINDOWINFO { cbSize: mem::size_of::<WINDOWINFO>() as u32, ..Default::default() };
     win_to_err(unsafe { GetWindowInfo(hwnd, &mut info) })?;
     Ok((info.rcClient.left - info.rcWindow.left, info.rcClient.top - info.rcWindow.top))
+}
+
+fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, io::Error> {
+    let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
+    placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
+    win_to_err(unsafe { GetWindowPlacement(hwnd, &mut placement) })?;
+    Ok(placement)
+}
+
+/// Whether the minimized window `hwnd` is restored maximized: its placement's
+/// `WPF_RESTORETOMAXIMIZED` (`WINDOWPLACEMENT`), which the system sets when it minimizes a
+/// maximized window (observed on Windows 11). `false` where the placement cannot be read.
+pub fn restores_maximized(hwnd: HWND) -> bool {
+    window_placement(hwnd).is_ok_and(|placement| placement.flags & WPF_RESTORETOMAXIMIZED != 0)
 }
 
 pub fn is_maximized(window: HWND) -> bool {
