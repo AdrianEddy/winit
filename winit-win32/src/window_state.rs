@@ -7,7 +7,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED,
+    GetWindowLongW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
     MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
@@ -435,12 +435,13 @@ impl WindowFlags {
             }
         }
 
-        if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {
+        // Read after the show above, which may have restored the window already.
+        let zoomed_at_show = diff.contains(WindowFlags::VISIBLE)
+            && new.contains(WindowFlags::VISIBLE)
+            && unsafe { IsZoomed(window) } != 0;
+        if let Some(command) = maximize_command(diff, new, zoomed_at_show) {
             unsafe {
-                ShowWindow(window, match new.contains(WindowFlags::MAXIMIZED) {
-                    true => SW_MAXIMIZE,
-                    false => SW_RESTORE,
-                });
+                ShowWindow(window, command);
             }
         }
 
@@ -472,7 +473,15 @@ impl WindowFlags {
         }
 
         if diff != WindowFlags::empty() {
-            let (style, style_ex) = new.to_window_styles();
+            let (mut style, style_ex) = new.to_window_styles();
+            // A hidden window keeps the system's maximized state: writing the maximized flag's
+            // `WS_MAXIMIZE` would change `IsZoomed` without the geometry, and its show would then
+            // find nothing to apply, where its `SW_MAXIMIZE` or `SW_RESTORE` (`maximize_command`)
+            // changes both.
+            if !new.contains(WindowFlags::VISIBLE) {
+                let live = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+                style = keep_live_maximize(style, live);
+            }
 
             unsafe {
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 1, 0);
@@ -652,6 +661,39 @@ pub(crate) fn show_command(visible: bool, activate: bool) -> SHOW_WINDOW_CMD {
     }
 }
 
+/// The style `apply_diff` writes to a hidden window: `style`, the flags' own, with the window's
+/// live `WS_MAXIMIZE` bit (`live`) in place of the maximized flag's. A hidden window is maximized
+/// or restored at its show ([`maximize_command`]), so its bit changes only there, with its
+/// geometry.
+pub(crate) fn keep_live_maximize(style: WINDOW_STYLE, live: WINDOW_STYLE) -> WINDOW_STYLE {
+    (style & !WS_MAXIMIZE) | (live & WS_MAXIMIZE)
+}
+
+/// The `ShowWindow` command that applies the maximized flag when the flags change from `new ^ diff`
+/// to `new`, if any. A visible maximized window is maximized, and one whose flag was cleared is
+/// restored. A hidden window gets neither: `SW_MAXIMIZE` "Activates the window and displays it as
+/// a maximized window", and `SW_RESTORE` "Activates and displays the window". It keeps the
+/// system's maximized state until its show ([`keep_live_maximize`]), which applies the flag: a
+/// maximized one is maximized, and one the system still has maximized (`zoomed_at_show`, read
+/// after the show's own command, which may have restored it) while the flag says not is restored.
+pub(crate) fn maximize_command(
+    diff: WindowFlags,
+    new: WindowFlags,
+    zoomed_at_show: bool,
+) -> Option<SHOW_WINDOW_CMD> {
+    if !new.contains(WindowFlags::VISIBLE) {
+        None
+    } else if new.contains(WindowFlags::MAXIMIZED) {
+        Some(SW_MAXIMIZE)
+    } else if diff.contains(WindowFlags::MAXIMIZED)
+        || (diff.contains(WindowFlags::VISIBLE) && zoomed_at_show)
+    {
+        Some(SW_RESTORE)
+    } else {
+        None
+    }
+}
+
 /// The window's state after a `WM_SIZE` whose type (its `wParam`) is `size_type`, given whether a
 /// minimized window is restored maximized (its placement's `WPF_RESTORETOMAXIMIZED`,
 /// [`util::restores_maximized`]) and whether the window is fullscreen (winit's own state, as the
@@ -760,6 +802,79 @@ mod tests {
         // A window to activate.
         assert_eq!(show_command(false, true), SW_SHOW);
         assert_eq!(show_command(true, true), SW_SHOW);
+    }
+
+    #[test]
+    fn a_hidden_window_is_neither_maximized_nor_restored() {
+        let max = WindowFlags::MAXIMIZED;
+        let other = WindowFlags::RESIZABLE;
+        // Another flag written to a hidden maximized window: no command, which would show it.
+        assert_eq!(maximize_command(other, max | other, false), None);
+        // Maximized, or restored, while hidden: applied at the show.
+        assert_eq!(maximize_command(max, max, false), None);
+        assert_eq!(maximize_command(max, WindowFlags::empty(), true), None);
+        // A visible maximized window is hidden: nothing either.
+        assert_eq!(maximize_command(WindowFlags::VISIBLE, max, true), None);
+    }
+
+    #[test]
+    fn a_visible_window_and_a_show_apply_the_maximized_flag() {
+        let max = WindowFlags::MAXIMIZED;
+        let vis = WindowFlags::VISIBLE;
+        let other = WindowFlags::RESIZABLE;
+        // Visible: maximized, restored, and maximized again at another flag's change.
+        assert_eq!(maximize_command(max, vis | max, false), Some(SW_MAXIMIZE));
+        assert_eq!(maximize_command(max, vis, true), Some(SW_RESTORE));
+        assert_eq!(maximize_command(other, vis | max | other, true), Some(SW_MAXIMIZE));
+        // Another flag's change on a visible window that is not maximized: nothing.
+        assert_eq!(maximize_command(other, vis | other, false), None);
+        // A show: a maximized window is maximized; one the system still has maximized while the
+        // flag says not (it was restored while hidden) is restored; any other gets nothing.
+        assert_eq!(maximize_command(vis, vis | max, false), Some(SW_MAXIMIZE));
+        assert_eq!(maximize_command(vis, vis, true), Some(SW_RESTORE));
+        assert_eq!(maximize_command(vis, vis, false), None);
+    }
+
+    /// **A hidden window's style keeps the system's maximized state**: the window's own
+    /// `WS_MAXIMIZE`, set or clear, takes the maximized flag's place, and every other bit is the
+    /// flags'.
+    #[test]
+    fn a_hidden_window_keeps_its_live_maximized_bit() {
+        let style = WS_CAPTION | WS_SIZEBOX;
+        let (max, vis) = (WS_MAXIMIZE, WS_VISIBLE);
+        assert_eq!(keep_live_maximize(style | max, 0), style, "maximized while hidden: not yet");
+        assert_eq!(keep_live_maximize(style, max), style | max, "restored while hidden: not yet");
+        assert_eq!(keep_live_maximize(style, max | vis), style | max, "only the maximized bit");
+    }
+
+    /// **A hidden window is neither maximized nor restored before its show**, on real (hidden,
+    /// never shown) windows: one given the maximized flag keeps `IsZoomed` false and its
+    /// rectangle, and one the system has maximized keeps `WS_MAXIMIZE` when the flag is cleared.
+    #[test]
+    fn a_hidden_window_keeps_its_system_maximized_state() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect};
+
+        let flags = WindowFlags::RESIZABLE | WindowFlags::MAXIMIZABLE;
+        let (style, ex_style) = flags.to_window_styles();
+        let zoomed = |window| unsafe { IsZoomed(window) } != 0;
+        let rect = |window| {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe { GetWindowRect(window, &mut r) };
+            (r.left, r.top, r.right, r.bottom)
+        };
+
+        let window = util::hidden_window(style, ex_style);
+        let made = rect(window);
+        flags.apply_diff(window, flags | WindowFlags::MAXIMIZED);
+        assert!(!zoomed(window), "maximized while hidden: not zoomed yet");
+        assert_eq!(rect(window), made, "maximized while hidden: its rectangle kept");
+        unsafe { DestroyWindow(window) };
+
+        let window = util::hidden_window(style | WS_MAXIMIZE, ex_style);
+        assert!(zoomed(window), "gate: made maximized");
+        (flags | WindowFlags::MAXIMIZED).apply_diff(window, flags);
+        assert!(zoomed(window), "restored while hidden: still zoomed");
+        unsafe { DestroyWindow(window) };
     }
 
     #[test]
