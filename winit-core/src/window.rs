@@ -1541,13 +1541,20 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     /// Brings the window to the front and sets input focus. Has no effect if the window is
     /// already in focus, minimized, or not visible.
     ///
-    /// This method steals input focus from other applications. Do not use this method unless
-    /// you are certain that's what the user wants. Focus stealing can cause an extremely disruptive
-    /// user experience.
+    /// This method steals input focus from other applications, on Windows only where the system
+    /// lets it (see below). Do not use this method unless you are certain that's what the user
+    /// wants. Focus stealing can cause an extremely disruptive user experience.
     ///
     /// ## Platform-specific
     ///
     /// - **iOS / Android / Wayland / Orbital:** Unsupported.
+    /// - **Windows:** `SetForegroundWindow`, then `SetFocus`, with no input sent. "The system
+    ///   restricts which processes can set the foreground window", and: "An application cannot
+    ///   force a window to the foreground while the user is working with another window. Instead,
+    ///   Windows flashes the taskbar button of the window to notify the user." Called from another
+    ///   thread, the two are queued to the window's thread, and this may return before they run.
+    ///   The foreground window is left as it is, also when it does not have the keyboard focus
+    ///   ([#4345](https://github.com/rust-windowing/winit/issues/4345)).
     fn focus_window(&self);
 
     /// Gets whether the window has keyboard focus.
