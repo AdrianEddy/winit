@@ -20,13 +20,15 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GWL_EXSTYLE, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics,
-    GetWindowInfo, GetWindowPlacement, GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS,
-    IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IDC_WAIT, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_SHOWMINNOACTIVE,
-    SetWindowPlacement, ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    ClipCursor, GA_ROOT, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GWLP_HWNDPARENT,
+    GetAncestor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindow,
+    GetWindowInfo, GetWindowPlacement, GetWindowRect, HWND_TOP, IDC_APPSTARTING, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE,
+    SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPlacement, SetWindowPos,
+    ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use winit_core::cursor::CursorIcon;
@@ -494,6 +496,48 @@ pub(crate) unsafe fn set_window_long(
     };
 }
 
+/// Makes `owner` the owner of the top-level window `hwnd`, or leaves `hwnd` without one for
+/// `None`, and answers whether `hwnd` is owned now.
+///
+/// The owner is written with `SetWindowLongPtrW`'s `GWLP_HWNDPARENT`, which "Sets a new owner for a
+/// top-level window", when it changes. "Only an overlapped or pop-up window can be an owner window;
+/// a child window cannot be an owner window": a child named as the owner gives its top-level window
+/// (`GetAncestor`'s `GA_ROOT`), as `CreateWindowExW` "assigns ownership to the top-level parent
+/// window of the child window".
+///
+/// "An owned window is always above its owner in the z-order", as one created owned is; but the
+/// write moves nothing in the z-order, and a window shown without activation (`SW_SHOWNOACTIVATE`)
+/// keeps its place there. A window below its new owner is placed right above it, not activated:
+/// where a later z-order change of either window would put it.
+pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> bool {
+    let owner = owner.map_or(ptr::null_mut(), |owner| unsafe { GetAncestor(owner, GA_ROOT) });
+    if unsafe { GetWindow(hwnd, GW_OWNER) } != owner {
+        unsafe { set_window_long(hwnd, GWLP_HWNDPARENT, owner as isize) };
+    }
+    if !owner.is_null() && !is_above(hwnd, owner) {
+        let above_owner = unsafe { GetWindow(owner, GW_HWNDPREV) };
+        let insert_after = if above_owner.is_null() { HWND_TOP } else { above_owner };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags) };
+    }
+    !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+}
+
+/// Whether the window `upper` is above the window `lower` in the z-order: `lower` follows it in
+/// the list of windows (`GW_HWNDNEXT`).
+pub(crate) fn is_above(upper: HWND, lower: HWND) -> bool {
+    let mut next = upper;
+    loop {
+        next = unsafe { GetWindow(next, GW_HWNDNEXT) };
+        if next.is_null() {
+            return false;
+        }
+        if next == lower {
+            return true;
+        }
+    }
+}
+
 /// A hidden top-level window of `style` and `ex_style`, of the predefined `STATIC` class, so no
 /// class is registered; never shown.
 #[cfg(test)]
@@ -524,10 +568,11 @@ pub(crate) fn hidden_window(style: u32, ex_style: u32) -> HWND {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GWL_STYLE, GetWindowLongW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowPos, WS_EX_LAYOUTRTL, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongW, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, WS_EX_LAYOUTRTL, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::*;
@@ -643,6 +688,49 @@ mod tests {
             "its normal placement is its rectangle"
         );
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// **A window given an owner is owned by it and above it, and unowned again without one**: the
+    /// owner is written, the window placed right above an owner made after it (above it so far),
+    /// and a child named as the owner gives its top-level window.
+    #[test]
+    fn a_window_given_an_owner_is_owned_by_it_and_above_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD;
+
+        let window = hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        let owner = hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        assert!(is_above(owner, window), "gate: the owner, made later, is above the window");
+
+        assert!(unsafe { set_owner(window, Some(owner)) }, "owned");
+        assert_eq!(unsafe { GetWindow(window, GW_OWNER) }, owner, "owned by the owner named");
+        assert!(is_above(window, owner), "above its owner");
+        assert!(!unsafe { set_owner(window, None) }, "unowned");
+        assert!(unsafe { GetWindow(window, GW_OWNER) }.is_null(), "without an owner again");
+
+        let class = encode_wide("STATIC");
+        let child = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                WS_CHILD,
+                0,
+                0,
+                100,
+                80,
+                owner,
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        assert!(!child.is_null(), "CreateWindowExW: {}", io::Error::last_os_error());
+        assert!(unsafe { set_owner(window, Some(child)) }, "owned through the child");
+        assert_eq!(unsafe { GetWindow(window, GW_OWNER) }, owner, "by its top-level window");
+        unsafe { set_owner(window, None) };
+        // The child is destroyed with its parent.
+        unsafe { DestroyWindow(owner) };
+        unsafe { DestroyWindow(window) };
     }
 
     /// The frame `AdjustWindowRectExForDpi` gives `hwnd` for its styles and DPI: how far its window
