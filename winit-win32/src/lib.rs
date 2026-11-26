@@ -32,6 +32,7 @@ use ::dpi::PhysicalSize;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
+use winit_core::error::RequestError;
 use winit_core::event::DeviceId;
 use winit_core::icon::{BadIcon, Icon};
 use winit_core::window::{PlatformWindowAttributes, Window as CoreWindow};
@@ -260,6 +261,49 @@ pub trait WindowExtWindows {
     /// Whether to show or hide the window icon in the taskbar.
     fn set_skip_taskbar(&self, skip: bool);
 
+    /// Makes `owner` the owner of the window after its creation, or leaves the window without one
+    /// for `None`, keeping its style ([`WindowAttributesWindows::with_owner_window`] creates a
+    /// `WS_POPUP` window instead). May be called from any thread.
+    ///
+    /// From MSDN:
+    /// - An owned window is always above its owner in the z-order. A window below its new owner is
+    ///   placed right above it, not activated, and a window given a topmost owner is made topmost.
+    /// - The system automatically destroys an owned window when its owner is destroyed: leave the
+    ///   window without an owner before its owner is destroyed if it is to outlive it.
+    /// - An owned window is hidden when its owner is minimized.
+    /// - Only an overlapped or pop-up window can be an owner window; a child window cannot be an
+    ///   owner window. A child window named as the owner gives its top-level window, as at
+    ///   creation.
+    ///
+    /// The owner must be a window of the event loop's thread: creating a cross-thread owner/owned
+    /// relationship attaches the two threads' input queues, and placing the window above an owner
+    /// of another thread would wait on that thread.
+    ///
+    /// An owned window is not put on the taskbar: "The Shell creates a button on the taskbar
+    /// whenever an application creates a window that isn't owned", and the window loses the
+    /// `WS_EX_APPWINDOW` style a window created without an owner has, which "Forces a top-level
+    /// window onto the taskbar when the window is visible". A window left without an owner gets it
+    /// back, but for a window created owned (a `WS_POPUP` window), which never has it. Only that
+    /// style's bit is written. Set the owner while the window is hidden: "If you want to
+    /// dynamically change a window's style to one that does not support visible taskbar buttons,
+    /// you must hide the window first (by calling ShowWindow with SW_HIDE), change the window
+    /// style, and then show the window."
+    ///
+    /// A child window has a parent, not an owner, and an anchored window is placed relative to the
+    /// owner it was created with: for these, the call fails with
+    /// [`RequestError::NotSupported`] and changes nothing. So does an owner of another thread, the
+    /// window itself, or a window the window owns, directly or through its owners; an owner that
+    /// is not a window fails with [`RequestError::Os`] and changes nothing.
+    ///
+    /// Called on the event loop's thread, the owner is set before the call returns, and a failure
+    /// to write the owner, its taskbar style or the window's place is the call's
+    /// [`RequestError::Os`], naming what failed. Called from another thread, it is set on the event
+    /// loop's thread after the call returns, and such a failure is logged.
+    ///
+    /// For more information, see <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    /// and <https://learn.microsoft.com/en-us/windows/win32/shell/taskbar#managing-taskbar-buttons>.
+    fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError>;
+
     /// Shows or hides the background drop shadow for undecorated windows.
     ///
     /// Enabling the shadow causes a thin 1px line to appear on the top of the window.
@@ -371,6 +415,12 @@ impl WindowExtWindows for dyn CoreWindow + '_ {
     fn set_skip_taskbar(&self, skip: bool) {
         let window = self.cast_ref::<Window>().unwrap();
         window.set_skip_taskbar(skip)
+    }
+
+    #[inline]
+    fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError> {
+        let window = self.cast_ref::<Window>().unwrap();
+        window.set_owner_window(owner)
     }
 
     #[inline]
@@ -519,6 +569,9 @@ impl WindowAttributesWindows {
     /// - An owned window is hidden when its owner is minimized.
     ///
     /// For more information, see <https://docs.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    ///
+    /// The window is created with the `WS_POPUP` style, without a title bar or a frame. To give a
+    /// window an owner and keep its style, see [`WindowExtWindows::set_owner_window`].
     ///
     /// [`WindowAttributes::with_parent_window`]: winit_core::window::WindowAttributes::with_parent_window
     pub fn with_owner_window(mut self, parent: HWND) -> Self {

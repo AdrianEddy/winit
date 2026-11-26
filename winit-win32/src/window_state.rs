@@ -1,9 +1,9 @@
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard};
 use std::{fmt, io, ptr};
 
 use bitflags::bitflags;
 use dpi::{PhysicalPosition, PhysicalSize, Size};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
     WS_SYSMENU, WS_VISIBLE,
 };
+use winit_core::error::{NotSupportedError, RequestError};
 use winit_core::icon::Icon;
 use winit_core::keyboard::ModifiersState;
 use winit_core::monitor::Fullscreen;
@@ -277,6 +278,74 @@ impl WindowState {
         f(&mut self.window_flags);
     }
 
+    /// Makes `owner` the owner of the window, or leaves the window without one for `None`
+    /// ([`util::set_owner`]), and the window's taskbar style follows ([`WindowFlags::set_owned`]):
+    /// an owned window is not put on the taskbar, and one without an owner is. Only that style's
+    /// bit, `WS_EX_APPWINDOW`, is written, over the window's own extended style: its other styles,
+    /// those its flags do not hold included, are kept, and the write neither shows nor activates
+    /// it. Takes the state's lock only between the two writes, each of which sends the window
+    /// messages, so they find it free.
+    ///
+    /// The flags follow the owner the window has once the setter is done, also when the setter
+    /// failed part way; when that owner cannot be read, they are left as they were. When the
+    /// style's read or write fails, the flags still hold the owner, and the next change of the
+    /// window's flags, which writes its whole extended style from them
+    /// ([`WindowFlags::apply_diff`]), writes the bit. The first failure is the error.
+    pub fn set_owner(
+        this: &Mutex<Self>,
+        window: HWND,
+        owner: Option<HWND>,
+    ) -> Result<(), RequestError> {
+        let set = unsafe { util::set_owner(window, owner) };
+        let owned = match util::owner_of(window) {
+            Ok(owner) => !owner.is_null(),
+            Err(error) => {
+                let read = os_error!(io::Error::new(
+                    error.kind(),
+                    format!("reading the window's owner after the setter: {error}"),
+                ));
+                return set.and(Err(read.into()));
+            },
+        };
+        let flags = {
+            let mut state = this.lock().unwrap();
+            state.window_flags.set_owned(owned);
+            state.window_flags
+        };
+        let app_window = flags.to_window_styles().1 & WS_EX_APPWINDOW;
+        // A style of zero is a style: "To get extended error information, call GetLastError".
+        unsafe { SetLastError(0) };
+        let ex_style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+        if ex_style == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                let read = os_error!(io::Error::new(
+                    error.kind(),
+                    format!("reading the window's extended style: {error}"),
+                ));
+                return set.and(Err(read.into()));
+            }
+        }
+        let written = (ex_style & !WS_EX_APPWINDOW) | app_window;
+        if written != ex_style {
+            // "If the previous value of the specified 32-bit integer is zero, and the function
+            // succeeds, the return value is zero, but the function does not clear the last error
+            // information."
+            unsafe { SetLastError(0) };
+            if unsafe { SetWindowLongW(window, GWL_EXSTYLE, written as i32) } == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(0) {
+                    let write = os_error!(io::Error::new(
+                        error.kind(),
+                        format!("writing the window's taskbar style: {error}"),
+                    ));
+                    return set.and(Err(write.into()));
+                }
+            }
+        }
+        set
+    }
+
     pub fn has_active_focus(&self) -> bool {
         self.is_active && self.is_focused
     }
@@ -320,6 +389,31 @@ impl MouseProperties {
 }
 
 impl WindowFlags {
+    /// Makes these the flags of an owned window, or of a window without an owner. An owned window
+    /// is not put on the taskbar: the Shell "creates a button on the taskbar whenever an
+    /// application creates a window that isn't owned", and `WS_EX_APPWINDOW` "Forces a top-level
+    /// window onto the taskbar when the window is visible". One without an owner is, with
+    /// `WS_EX_APPWINDOW` (`ON_TASKBAR`).
+    pub fn set_owned(&mut self, owned: bool) {
+        self.set(WindowFlags::ON_TASKBAR, !owned);
+    }
+
+    /// Whether a window with these flags can be given another owner, or why not. A child window
+    /// has a parent, and "A window can have either a parent or an owner, or neither, but never both
+    /// simultaneously". An anchored window is placed relative to its parent, which Windows keeps as
+    /// its owner (or to the screen without one), so its owner stays the one it was created with.
+    pub fn owner_settable(self) -> Result<(), NotSupportedError> {
+        if self.contains(WindowFlags::CHILD) {
+            Err(NotSupportedError::new("a child window has a parent, not an owner"))
+        } else if self.contains(WindowFlags::ANCHORED) {
+            Err(NotSupportedError::new(
+                "an anchored window is placed relative to the owner it was created with",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn mask(mut self) -> WindowFlags {
         if self.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN) {
             self |= WindowFlags::EXCLUSIVE_FULLSCREEN_OR_MASK;
@@ -910,5 +1004,112 @@ mod tests {
         // An iconic window is minimized, whether or not it returns to maximized.
         assert_eq!(live_size_type(true, false), SIZE_MINIMIZED);
         assert_eq!(live_size_type(true, true), SIZE_MINIMIZED);
+    }
+
+    /// The flags of a window without an owner, as its creation sets them: decorated, resizable,
+    /// closable, on the taskbar.
+    fn unowned_flags() -> WindowFlags {
+        let mut flags =
+            WindowFlags::MARKER_DECORATIONS | WindowFlags::RESIZABLE | WindowFlags::CLOSABLE;
+        flags.set_owned(false);
+        flags
+    }
+
+    fn app_window(ex_style: WINDOW_EX_STYLE) -> bool {
+        ex_style & WS_EX_APPWINDOW != 0
+    }
+
+    #[test]
+    fn an_owned_window_is_not_put_on_the_taskbar() {
+        let mut flags = unowned_flags();
+        assert!(app_window(flags.to_window_styles().1), "without an owner: on the taskbar");
+        flags.set_owned(true);
+        assert!(!app_window(flags.to_window_styles().1), "owned: not on the taskbar");
+        flags.set_owned(false);
+        assert!(app_window(flags.to_window_styles().1), "without an owner again: on it again");
+    }
+
+    #[test]
+    fn a_child_or_anchored_window_keeps_its_owner() {
+        assert!(unowned_flags().owner_settable().is_ok(), "a top-level window");
+        assert!((unowned_flags() | WindowFlags::CHILD).owner_settable().is_err(), "a child");
+        assert!((unowned_flags() | WindowFlags::ANCHORED).owner_settable().is_err(), "anchored");
+    }
+
+    /// **A window given an owner after its creation leaves the taskbar, and returns to it once it
+    /// is without an owner again**: on a real (hidden, never shown) window, its owner, its flags
+    /// and its extended style follow.
+    #[test]
+    fn a_window_given_an_owner_leaves_the_taskbar_and_returns_without_one() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GW_OWNER, GetWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        let flags = unowned_flags();
+        let (style, ex_style) = flags.to_window_styles();
+        let window = util::hidden_window(style, ex_style);
+        let owner = util::hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        let state = Mutex::new(WindowState::new(
+            &WindowAttributes::default(),
+            &WindowAttributesWindows::default(),
+            1.0,
+            Theme::Light,
+            None,
+        ));
+        state.lock().unwrap().set_window_flags_in_place(|f| *f = flags);
+        let live = || app_window(unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32);
+        let flagged = || state.lock().unwrap().window_flags.contains(WindowFlags::ON_TASKBAR);
+        assert!(live() && flagged(), "gate: made on the taskbar");
+
+        WindowState::set_owner(&state, window, Some(owner)).unwrap();
+        assert_eq!(unsafe { GetWindow(window, GW_OWNER) }, owner, "owned");
+        assert!(!flagged(), "owned: its flags off the taskbar");
+        assert!(!live(), "owned: its extended style off the taskbar");
+
+        WindowState::set_owner(&state, window, None).unwrap();
+        assert!(unsafe { GetWindow(window, GW_OWNER) }.is_null(), "without an owner");
+        assert!(flagged() && live(), "without an owner: on the taskbar again");
+
+        unsafe { DestroyWindow(owner) };
+        unsafe { DestroyWindow(window) };
+    }
+
+    /// **Giving a window an owner, or taking it away, writes only its taskbar style**: on a real
+    /// (hidden, never shown) window, styles set on it directly, which its flags do not hold
+    /// (`WS_DISABLED`, which `EnableWindow` sets, and `WS_EX_LAYERED`), are kept, and it stays
+    /// hidden.
+    #[test]
+    fn a_window_given_an_owner_keeps_its_other_styles() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, IsWindowVisible, WS_DISABLED, WS_OVERLAPPEDWINDOW,
+        };
+
+        let flags = unowned_flags();
+        let (style, ex_style) = flags.to_window_styles();
+        let window = util::hidden_window(style | WS_DISABLED, ex_style | WS_EX_LAYERED);
+        let owner = util::hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        let state = Mutex::new(WindowState::new(
+            &WindowAttributes::default(),
+            &WindowAttributesWindows::default(),
+            1.0,
+            Theme::Light,
+            None,
+        ));
+        state.lock().unwrap().set_window_flags_in_place(|f| *f = flags);
+        let styles = || unsafe {
+            (GetWindowLongW(window, GWL_STYLE) as u32, GetWindowLongW(window, GWL_EXSTYLE) as u32)
+        };
+        let (made, made_ex) = styles();
+        assert!(made & WS_DISABLED != 0 && made_ex & WS_EX_LAYERED != 0, "gate: made with both");
+        assert!(app_window(made_ex), "gate: made on the taskbar");
+
+        WindowState::set_owner(&state, window, Some(owner)).unwrap();
+        assert_eq!(styles(), (made, made_ex & !WS_EX_APPWINDOW), "owned: its taskbar style only");
+        WindowState::set_owner(&state, window, None).unwrap();
+        assert_eq!(styles(), (made, made_ex), "without an owner: its taskbar style only");
+        assert_eq!(unsafe { IsWindowVisible(window) }, 0, "still hidden");
+
+        unsafe { DestroyWindow(owner) };
+        unsafe { DestroyWindow(window) };
     }
 }

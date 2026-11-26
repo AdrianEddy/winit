@@ -223,6 +223,25 @@ impl Window {
         unsafe { set_skip_taskbar(self.hwnd(), skip) };
     }
 
+    pub fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError> {
+        self.window_state_lock().window_flags.owner_settable()?;
+        // Refused here, on any thread, before anything changes.
+        let owner = owner.map(|owner| util::owner_for(self.hwnd(), owner)).transpose()?;
+        if self.thread_executor.in_event_loop_thread() {
+            return WindowState::set_owner(&self.window_state, self.hwnd(), owner);
+        }
+        let window = self.window;
+        let owner = owner.map(SyncWindowHandle);
+        let window_state = Arc::clone(&self.window_state);
+        self.thread_executor.execute_in_thread(move || {
+            let owner = owner.map(|owner| owner.hwnd());
+            if let Err(error) = WindowState::set_owner(&window_state, window.hwnd(), owner) {
+                warn!("set_owner_window: {error}");
+            }
+        });
+        Ok(())
+    }
+
     pub fn set_undecorated_shadow(&self, shadow: bool) {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
@@ -1739,10 +1758,11 @@ unsafe fn init(
     let mut fallback_parent = || match win_attributes.owner {
         Some(parent) => {
             window_flags.set(WindowFlags::POPUP, true);
+            window_flags.set_owned(true);
             Some(parent)
         },
         None => {
-            window_flags.set(WindowFlags::ON_TASKBAR, true);
+            window_flags.set_owned(false);
             None
         },
     };
