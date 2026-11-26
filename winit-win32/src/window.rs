@@ -223,6 +223,18 @@ impl Window {
         unsafe { set_skip_taskbar(self.hwnd(), skip) };
     }
 
+    pub fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError> {
+        self.window_state_lock().window_flags.owner_settable()?;
+        let window = self.window;
+        let owner = owner.map(SyncWindowHandle);
+        let window_state = Arc::clone(&self.window_state);
+
+        self.thread_executor.execute_in_thread(move || {
+            WindowState::set_owner(&window_state, window.hwnd(), owner.map(|owner| owner.hwnd()));
+        });
+        Ok(())
+    }
+
     pub fn set_undecorated_shadow(&self, shadow: bool) {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
@@ -1739,10 +1751,11 @@ unsafe fn init(
     let mut fallback_parent = || match win_attributes.owner {
         Some(parent) => {
             window_flags.set(WindowFlags::POPUP, true);
+            window_flags.set_owned(true);
             Some(parent)
         },
         None => {
-            window_flags.set(WindowFlags::ON_TASKBAR, true);
+            window_flags.set_owned(false);
             None
         },
     };
