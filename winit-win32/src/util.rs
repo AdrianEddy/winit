@@ -494,15 +494,40 @@ pub(crate) unsafe fn set_window_long(
     };
 }
 
+/// A hidden top-level window of `style` and `ex_style`, of the predefined `STATIC` class, so no
+/// class is registered; never shown.
+#[cfg(test)]
+pub(crate) fn hidden_window(style: u32, ex_style: u32) -> HWND {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::CreateWindowExW;
+
+    let class = encode_wide("STATIC");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class.as_ptr(),
+            ptr::null(),
+            style,
+            100,
+            100,
+            400,
+            300,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            GetModuleHandleW(ptr::null()),
+            ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null(), "CreateWindowExW: {}", io::Error::last_os_error());
+    hwnd
+}
+
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongW, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowPos, WS_EX_LAYOUTRTL, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        DestroyWindow, GWL_STYLE, GetWindowLongW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos, WS_EX_LAYOUTRTL, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     use super::*;
@@ -618,30 +643,6 @@ mod tests {
             "its normal placement is its rectangle"
         );
         unsafe { DestroyWindow(hwnd) };
-    }
-
-    /// A hidden top-level window of `style` and `ex_style`, of the predefined `STATIC` class, so
-    /// no class is registered; never shown.
-    fn hidden_window(style: u32, ex_style: u32) -> HWND {
-        let class = encode_wide("STATIC");
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class.as_ptr(),
-                ptr::null(),
-                style,
-                100,
-                100,
-                400,
-                300,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                GetModuleHandleW(ptr::null()),
-                ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null(), "CreateWindowExW: {}", io::Error::last_os_error());
-        hwnd
     }
 
     /// The frame `AdjustWindowRectExForDpi` gives `hwnd` for its styles and DPI: how far its window

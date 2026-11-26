@@ -550,8 +550,12 @@ pub enum WindowEvent {
     ///   after [`WindowEvent::SurfaceResized`] (whose handler may change the state), and after
     ///   [`Window::set_fullscreen`] has applied. A minimized window keeps the maximized flag it
     ///   returns to, which [`Window::is_maximized`] does not read: it is `false` while the window
-    ///   is minimized. [`Window::fullscreen`] answers winit's record of the last request from the
-    ///   request on, before the window has applied it.
+    ///   is minimized. A hidden window takes the maximized state asked for while it is hidden at
+    ///   its show, where this event reports it; until then [`Window::is_maximized`] answers the
+    ///   request. A resize while it is hidden (`WM_DPICHANGED`'s handler makes one on Windows 11)
+    ///   sets the state from the window's own first, and so drops the change asked for.
+    ///   [`Window::fullscreen`] answers winit's record of the last request from the request on,
+    ///   before the window has applied it.
     /// - **macOS:** Read when the window is minimized or restored, enters or leaves fullscreen, or
     ///   is moved or resized other than by a live resize, whose end reads it. A fullscreen window
     ///   is not also maximized. The getters read otherwise: [`Window::is_maximized`] is the
