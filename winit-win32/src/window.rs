@@ -28,9 +28,8 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Ole::RegisterDragDrop;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture,
-    SendInput, ToUnicode, VIRTUAL_KEY, VK_LMENU, VK_MENU, VK_SPACE,
+    EnableWindow, GetActiveWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture, SetFocus,
+    ToUnicode, VIRTUAL_KEY, VK_SPACE,
 };
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1198,15 +1197,19 @@ impl CoreWindow for Window {
 
     #[inline]
     fn focus_window(&self) {
-        let window_flags = self.window_state_lock().window_flags();
+        let window = self.window;
+        let window_state = Arc::clone(&self.window_state);
+        self.thread_executor.execute_in_thread(move || {
+            let hwnd = window.hwnd();
+            let window_flags = window_state.lock().unwrap().window_flags();
+            let is_visible = window_flags.contains(WindowFlags::VISIBLE);
+            let is_minimized = util::is_minimized(hwnd);
+            let is_foreground = hwnd == unsafe { GetForegroundWindow() };
 
-        let is_visible = window_flags.contains(WindowFlags::VISIBLE);
-        let is_minimized = util::is_minimized(self.hwnd());
-        let is_foreground = self.window.hwnd() == unsafe { GetForegroundWindow() };
-
-        if is_visible && !is_minimized && !is_foreground {
-            unsafe { force_window_active(self.window.hwnd()) };
-        }
+            if is_visible && !is_minimized && !is_foreground {
+                unsafe { activate_window(hwnd) };
+            }
+        });
     }
 
     #[inline]
@@ -1704,7 +1707,7 @@ unsafe fn init(
     // size.
     if fullscreen.is_some() {
         win.set_fullscreen(fullscreen);
-        unsafe { force_window_active(win.window.hwnd()) };
+        unsafe { activate_window(win.window.hwnd()) };
     } else if maximized {
         win.set_maximized(true);
     }
@@ -1840,44 +1843,18 @@ pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
     });
 }
 
-unsafe fn force_window_active(handle: HWND) {
-    // In some situation, calling SetForegroundWindow could not bring up the window,
-    // This is a little hack which can "steal" the foreground window permission
-    // We only call this function in the window creation, so it should be fine.
-    // See : https://stackoverflow.com/questions/10740346/setforegroundwindow-only-working-while-visual-studio-is-open
-    let alt_sc = unsafe { MapVirtualKeyW(VK_MENU as u32, MAPVK_VK_TO_VSC) };
-
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LMENU,
-                    wScan: alt_sc as u16,
-                    dwFlags: KEYEVENTF_EXTENDEDKEY,
-                    dwExtraInfo: 0,
-                    time: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LMENU,
-                    wScan: alt_sc as u16,
-                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                    dwExtraInfo: 0,
-                    time: 0,
-                },
-            },
-        },
-    ];
-
-    // Simulate a key press and release
-    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), mem::size_of::<INPUT>() as i32) };
-
-    unsafe { SetForegroundWindow(handle) };
+/// Asks for the window's activation without sending input: `SetForegroundWindow`, then
+/// `SetFocus`. "The system restricts which processes can set the foreground window", and: "An
+/// application cannot force a window to the foreground while the user is working with another
+/// window. Instead, Windows flashes the taskbar button of the window to notify the user."
+/// `SetFocus` "also activates either the window that receives the focus or the parent of the window
+/// that receives the focus". Called on the window's thread: for `SetFocus`, "The window must be
+/// attached to the calling thread's message queue".
+unsafe fn activate_window(hwnd: HWND) {
+    unsafe {
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
 }
 
 /// Applies an IME request to the window's state, then to its input context.
@@ -1995,5 +1972,36 @@ mod tests {
         // The enable's association and cursor area, the update's cursor area, the disable's
         // association.
         assert_eq!(*free.borrow(), [true; 4]);
+    }
+
+    /// **The backend sends no synthetic input**: no `SendInput` call in its sources. An activation
+    /// is `SetForegroundWindow` and `SetFocus` ([`activate_window`]); a key sent to win the
+    /// foreground would go to the application that has it.
+    #[test]
+    fn the_backend_sends_no_synthetic_input() {
+        let sources = [
+            ("window.rs", include_str!("window.rs")),
+            ("event_loop.rs", include_str!("event_loop.rs")),
+            ("event_loop/runner.rs", include_str!("event_loop/runner.rs")),
+            ("keyboard.rs", include_str!("keyboard.rs")),
+            ("keyboard_layout.rs", include_str!("keyboard_layout.rs")),
+            ("util.rs", include_str!("util.rs")),
+            ("window_state.rs", include_str!("window_state.rs")),
+            ("ime.rs", include_str!("ime.rs")),
+            ("minimal_ime.rs", include_str!("minimal_ime.rs")),
+            ("raw_input.rs", include_str!("raw_input.rs")),
+            ("monitor.rs", include_str!("monitor.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("dpi.rs", include_str!("dpi.rs")),
+            ("dark_mode.rs", include_str!("dark_mode.rs")),
+            ("icon.rs", include_str!("icon.rs")),
+            ("definitions.rs", include_str!("definitions.rs")),
+            ("data_transfer.rs", include_str!("data_transfer.rs")),
+            ("clipboard_format.rs", include_str!("clipboard_format.rs")),
+        ];
+        let call = ["Send", "Input("].concat();
+        for (name, source) in sources {
+            assert!(!source.contains(&call), "{name} calls SendInput");
+        }
     }
 }
