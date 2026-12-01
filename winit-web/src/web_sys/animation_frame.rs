@@ -25,16 +25,30 @@ impl AnimationFrameHandler {
     where
         F: 'static + FnMut(),
     {
+        // A pending frame calls the closure being replaced: cancel it before that closure is
+        // dropped, and request the frame again for the new one.
+        let pending = self.handle.take();
+        if let Some(handle) = pending {
+            self.window.cancel_animation_frame(handle).expect("Failed to cancel animation frame");
+        }
+
         let handle = self.handle.clone();
         self.closure = Closure::new(move || {
             handle.set(None);
             f();
-        })
+        });
+
+        if pending.is_some() {
+            self.request();
+        }
     }
 
     pub fn request(&self) {
-        if let Some(handle) = self.handle.take() {
-            self.window.cancel_animation_frame(handle).expect("Failed to cancel animation frame");
+        // A pending frame runs the callback no later than a frame requested now would. The callback
+        // clears the handle before it runs, so a request made from inside it registers the
+        // following frame.
+        if self.handle.get().is_some() {
+            return;
         }
 
         let handle = self
@@ -59,3 +73,6 @@ impl Drop for AnimationFrameHandler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
