@@ -86,6 +86,9 @@ web_sys = { workspace = true, features = [
     "Worker",
 ] }
 
+[dev-dependencies]
+wasm-bindgen-test.workspace = true
+
 [target.'cfg(target_feature = "atomics")'.dependencies]
 atomic-waker.workspace = true
 concurrent-queue.workspace = true
