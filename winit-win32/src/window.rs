@@ -18,11 +18,12 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
+#[cfg(not(test))]
+use windows_sys::Win32::Graphics::Gdi::{CDS_FULLSCREEN, ChangeDisplaySettingsExW};
 use windows_sys::Win32::Graphics::Gdi::{
-    CDS_FULLSCREEN, ChangeDisplaySettingsExW, ClientToScreen, CreateRectRgn, CreateSolidBrush,
-    DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
-    DISP_CHANGE_SUCCESSFUL, DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow,
-    ScreenToClient,
+    ClientToScreen, CreateRectRgn, CreateSolidBrush, DEVMODEW, DISP_CHANGE, DISP_CHANGE_BADFLAGS,
+    DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL,
+    DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow, ScreenToClient,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -125,6 +126,18 @@ impl Window {
         self.window_state.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> MutexGuard<'_, WindowState> {
+        self.window_state_lock()
+    }
+
+    /// Makes the window's handle `hwnd` and returns the one it had, for the tests: a handle the
+    /// system reused after the window's destruction names another window, as this one then does.
+    #[cfg(test)]
+    pub(crate) fn set_handle(&mut self, hwnd: HWND) -> HWND {
+        mem::replace(&mut self.window, SyncWindowHandle(hwnd)).hwnd()
+    }
+
     // If the window is anchored the position is relative to the parent window and not
     // relative to the screen. Therefore we have to translate it from the parent
     // coordinate system to the display coordinate system
@@ -221,6 +234,22 @@ impl Window {
     pub fn set_skip_taskbar(&self, skip: bool) {
         self.window_state_lock().skip_taskbar = skip;
         unsafe { set_skip_taskbar(self.hwnd(), skip) };
+    }
+
+    /// A level request that changes no flag: the level reconciler alone, on the event loop thread,
+    /// queued for the loop from another thread. Once the event loop is dropped nothing runs or is
+    /// queued, and the drop drops the requests it never ran.
+    fn request_equal_level(&self) {
+        let window = self.window;
+        let window_state = Arc::clone(&self.window_state);
+        #[cfg(test)]
+        let token = crate::bands::trace::RequestToken;
+        self.thread_executor.execute_unless_dropped(move || {
+            let _ = &window;
+            #[cfg(test)]
+            let _ = &token;
+            WindowState::request_level(window_state.lock().unwrap(), window.hwnd(), |_| {});
+        });
     }
 
     pub fn set_undecorated_shadow(&self, shadow: bool) {
@@ -519,6 +548,13 @@ impl Drop for Window {
             self.set_fullscreen(None);
         }
 
+        // On the event loop thread, after the leave above: the display mode the window's own
+        // request set is restored by its record, whatever became of that leave (a family that
+        // cannot be read refuses it) or of a request still queued. Once the leave restored it,
+        // there is nothing left to restore.
+        let window_state = Arc::clone(&self.window_state);
+        self.thread_executor.execute_in_thread(move || restore_display_mode(&window_state));
+
         // Release the owner of a modal dialog before destroying this window, matching the order
         // Win32 modal dialogs are expected to close in. This runs on the event loop thread, so it
         // is ordered after any pending `set_visible`.
@@ -526,10 +562,13 @@ impl Drop for Window {
         self.thread_executor
             .execute_in_thread(move || set_modal_owner_disabled(&window_state, false));
 
+        // The window must be destroyed from the same thread that created it, so we send a custom
+        // message to be handled by our callback to do the actual work. It carries the window's
+        // lifetime: the window can be gone already (with its owner), and a window that reuses its
+        // handle then ignores the message.
+        let (wparam, lparam) = self.window_state_lock().lifetime.to_message();
         unsafe {
-            // The window must be destroyed from the same thread that created it, so we send a
-            // custom message to be handled by our callback to do the actual work.
-            PostMessageW(self.hwnd(), DESTROY_MSG_ID.get(), 0, 0);
+            PostMessageW(self.hwnd(), DESTROY_MSG_ID.get(), wparam, lparam);
         }
     }
 }
@@ -990,28 +1029,91 @@ impl CoreWindow for Window {
         let mut window_state_lock = window_state.lock().unwrap();
         let old_fullscreen = window_state_lock.fullscreen.clone();
 
+        // An equal request changes no flag, but its level is applied again, as an equal
+        // `set_window_level` would: a promotion declined or failed before is applied now. Without
+        // the lock, which the level's calls take, and on the event loop thread.
         match (&old_fullscreen, &fullscreen) {
             // Return if we already are in the same fullscreen mode
-            _ if old_fullscreen == fullscreen => return,
+            _ if old_fullscreen == fullscreen => {
+                drop(window_state_lock);
+                self.request_equal_level();
+                return;
+            },
             // Return if saved Borderless(monitor) is the same as current monitor when requested
             // fullscreen is Borderless(None)
             (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
                 if monitor.native_id() == monitor::current_monitor(window.hwnd()).native_id() =>
             {
+                drop(window_state_lock);
+                self.request_equal_level();
                 return;
             },
             _ => {},
         }
 
         window_state_lock.fullscreen.clone_from(&fullscreen);
+        window_state_lock.fullscreen_requests += 1;
+        let request = window_state_lock.fullscreen_requests;
         drop(window_state_lock);
 
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
+            let markers = |f: &mut WindowFlags| {
+                f.set(
+                    WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+                    matches!(fullscreen, Some(Fullscreen::Exclusive(_, _))),
+                );
+                f.set(
+                    WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    matches!(fullscreen, Some(Fullscreen::Borderless(_))),
+                );
+            };
+            // A window whose handle names another window now (it was destroyed with its owner while
+            // its `Window` lives on, and the handle reused) records the fullscreen, and its level,
+            // and makes no call on the handle, which would act on the window that has it now.
+            // Leaving exclusive fullscreen, it restores a display mode its own request set: the
+            // restore names no window.
+            let lifetime = window_state.lock().unwrap().lifetime;
+            if !crate::bands::is_this_window(window.hwnd(), lifetime) {
+                let mut state = window_state.lock().unwrap();
+                state.fullscreen_applied.clone_from(&fullscreen);
+                let level = WindowState::begin_level_request(state, window.hwnd(), None, markers);
+                debug_assert!(level.is_none(), "a level call on another window");
+                if !matches!(fullscreen, Some(Fullscreen::Exclusive(_, _))) {
+                    restore_display_mode(&window_state);
+                }
+                return;
+            }
+
+            // The window's family, read before anything of the request is made: the display mode
+            // change and the markers come before its level call, which would find the family
+            // unknown only after them. A family that cannot be read refuses the request whole:
+            // nothing changes, and the recorded fullscreen goes back to the one the event loop
+            // last applied, unless a later request has been recorded since, which keeps its own.
+            // The level call reads the family again at its place, so that the windows the mode
+            // change, the peek and the flag change destroy or re-own are not taken for members;
+            // this read is used there only when that one fails.
+            let flags = window_state.lock().unwrap().window_flags;
+            let top = match crate::bands::read_ahead(window.hwnd(), flags) {
+                Ok(top) => top,
+                Err(failure) => {
+                    let mut state = window_state.lock().unwrap();
+                    if state.fullscreen_requests == request {
+                        state.fullscreen = state.fullscreen_applied.clone();
+                    }
+                    drop(state);
+                    warn!("fullscreen of {:x} not applied: {failure}", window.hwnd() as isize);
+                    #[cfg(test)]
+                    crate::bands::trace::outcome(crate::bands::Outcome::Failed(failure));
+                    return;
+                },
+            };
+            window_state.lock().unwrap().fullscreen_applied.clone_from(&fullscreen);
+
             // Change video mode if we're transitioning to or from exclusive
             // fullscreen
-            match (&old_fullscreen, &fullscreen) {
-                (_, Some(Fullscreen::Exclusive(monitor, video_mode))) => {
+            match &fullscreen {
+                Some(Fullscreen::Exclusive(monitor, video_mode)) => {
                     let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
                     let video_mode =
                         match monitor.video_mode_handles().find(|mode| &mode.mode == video_mode) {
@@ -1021,12 +1123,9 @@ impl CoreWindow for Window {
                     let monitor_info = monitor::get_monitor_info(monitor.native_id() as _).unwrap();
 
                     let res = unsafe {
-                        ChangeDisplaySettingsExW(
+                        change_display_settings(
                             monitor_info.szDevice.as_ptr(),
                             &*video_mode.native_video_mode,
-                            ptr::null_mut(),
-                            CDS_FULLSCREEN,
-                            ptr::null(),
                         )
                     };
 
@@ -1035,25 +1134,9 @@ impl CoreWindow for Window {
                     debug_assert!(res != DISP_CHANGE_BADPARAM);
                     debug_assert!(res != DISP_CHANGE_FAILED);
                     assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
+                    window_state.lock().unwrap().display_mode_set = true;
                 },
-                (Some(Fullscreen::Exclusive(..)), _) => {
-                    let res = unsafe {
-                        ChangeDisplaySettingsExW(
-                            ptr::null(),
-                            ptr::null(),
-                            ptr::null_mut(),
-                            CDS_FULLSCREEN,
-                            ptr::null(),
-                        )
-                    };
-
-                    debug_assert!(res != DISP_CHANGE_BADFLAGS);
-                    debug_assert!(res != DISP_CHANGE_BADMODE);
-                    debug_assert!(res != DISP_CHANGE_BADPARAM);
-                    debug_assert!(res != DISP_CHANGE_FAILED);
-                    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
-                },
-                _ => (),
+                _ => restore_display_mode(&window_state),
             }
 
             unsafe {
@@ -1069,25 +1152,42 @@ impl CoreWindow for Window {
                 PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
             }
 
-            // Update window style
-            WindowState::set_window_flags(window_state.lock().unwrap(), window.hwnd(), |f| {
-                f.set(
-                    WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
-                    matches!(fullscreen, Some(Fullscreen::Exclusive(_, _))),
-                );
-                f.set(
-                    WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-                    matches!(fullscreen, Some(Fullscreen::Borderless(_))),
-                );
-            });
+            // Update window style. Exclusive fullscreen puts the window always on top, so this is a
+            // level request too; its end runs last, after the calls below that can move the window.
+            let state = window_state.lock().unwrap();
+            let mut level = WindowState::begin_level_request(state, window.hwnd(), top, markers);
+            debug_assert!(
+                !level.as_ref().is_some_and(crate::bands::LevelCall::family_unknown),
+                "the family was read ahead"
+            );
+            let end = |level: Option<crate::bands::LevelCall>| {
+                if let Some(level) = level {
+                    crate::bands::finish_level(level);
+                }
+            };
+            // The messages the mode change, the peek and the flag change send can destroy the
+            // window, and so can those of each call below that can move it: each later call is made
+            // only while the handle still names the window, and the request ends at the first
+            // check that finds it does not.
+            let gone = || !crate::bands::is_this_window(window.hwnd(), lifetime);
+            if gone() {
+                end(level);
+                return;
+            }
 
             // Mark as fullscreen window wrt to z-order
             //
             // this needs to be called before the below fullscreen SetWindowPos as this itself
             // will generate WM_SIZE messages of the old window size that can race with what we set
             // below
+            #[cfg(test)]
+            crate::bands::trace::native("taskbar mark", window.hwnd());
             unsafe {
                 taskbar_mark_fullscreen(window.hwnd(), fullscreen.is_some());
+            }
+            if gone() {
+                end(level);
+                return;
             }
 
             // Update window bounds
@@ -1116,7 +1216,11 @@ impl CoreWindow for Window {
                     let position: (i32, i32) = monitor.position().unwrap_or_default().into();
                     let size: (u32, u32) = monitor.size().into();
 
-                    unsafe {
+                    // The bounds call activates the window, which can hand the default IME window
+                    // over.
+                    #[cfg(test)]
+                    crate::bands::trace::native("fullscreen bounds", window.hwnd());
+                    crate::bands::activating(&mut level, || unsafe {
                         SetWindowPos(
                             window.hwnd(),
                             ptr::null_mut(),
@@ -1125,27 +1229,47 @@ impl CoreWindow for Window {
                             size.0 as i32,
                             size.1 as i32,
                             SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
-                        );
-                        InvalidateRgn(window.hwnd(), ptr::null_mut(), false.into());
+                        ) != 0
+                    });
+                    if gone() {
+                        end(level);
+                        return;
                     }
+                    crate::bands::sys::invalidate(window.hwnd());
                 },
                 None => {
                     let mut window_state_lock = window_state.lock().unwrap();
                     if let Some(SavedWindow { placement }) = window_state_lock.saved_window.take() {
                         drop(window_state_lock);
-                        unsafe {
-                            SetWindowPlacement(window.hwnd(), &placement);
-                            InvalidateRgn(window.hwnd(), ptr::null_mut(), false.into());
+                        // The restore applies the saved show command, which can activate the
+                        // window and hand the default IME window over.
+                        #[cfg(test)]
+                        crate::bands::trace::native("placement restore", window.hwnd());
+                        crate::bands::activating(&mut level, || unsafe {
+                            SetWindowPlacement(window.hwnd(), &placement) != 0
+                        });
+                        if gone() {
+                            end(level);
+                            return;
                         }
+                        crate::bands::sys::invalidate(window.hwnd());
                     }
                 },
             }
 
             // The system has no fullscreen state, so a change that leaves the window's size as
             // it was sends no `WM_SIZE` to report it from.
+            #[cfg(test)]
+            crate::bands::trace::native("state report", window.hwnd());
             unsafe {
                 SendMessageW(window.hwnd(), event_loop::REPORT_STATE_MSG_ID.get(), 0, 0);
             }
+
+            // The level request's bottom level and read-back, after the taskbar mark, the bounds
+            // call and the placement restore, any of which can move the window.
+            #[cfg(test)]
+            crate::bands::trace::mark("fullscreen moves done");
+            end(level);
         });
     }
 
@@ -1172,7 +1296,7 @@ impl CoreWindow for Window {
 
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
-            WindowState::set_window_flags(window_state.lock().unwrap(), window.hwnd(), |f| {
+            WindowState::request_level(window_state.lock().unwrap(), window.hwnd(), |f| {
                 f.set(WindowFlags::ALWAYS_ON_TOP, level == WindowLevel::AlwaysOnTop);
                 f.set(WindowFlags::ALWAYS_ON_BOTTOM, level == WindowLevel::AlwaysOnBottom);
             });
@@ -1542,6 +1666,18 @@ impl InitData<'_> {
                 self.attributes.preferred_theme,
             );
             let window_state = Arc::new(Mutex::new(window_state));
+            // The flags start with the window's level, so this first change sends no level call
+            // inside `WM_NCCREATE`: always on top comes from the creation style's
+            // `WS_EX_TOPMOST`, and always on bottom, for a top-level window, from
+            // `bottom_at_creation`, once `CreateWindowExW` has returned. A `CHILD` window owes no
+            // level: "If the created window is a child window, its default position is at the
+            // bottom of the Z-order".
+            {
+                let mut state = window_state.lock().unwrap();
+                state.window_flags = self.window_flags & WindowFlags::LEVEL;
+                state.bottom_owed = !self.window_flags.contains(WindowFlags::CHILD)
+                    && (self.window_flags & WindowFlags::LEVEL) == WindowFlags::ALWAYS_ON_BOTTOM;
+            }
             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                 *f = self.window_flags
             });
@@ -1603,15 +1739,20 @@ impl InitData<'_> {
     // The user data will be registered for the window and can be accessed within the window event
     // callback.
     pub unsafe fn on_nccreate(&mut self, window: HWND) -> Option<isize> {
+        #[cfg(test)]
+        crate::bands::trace::mark("WM_NCCREATE");
         let runner = self.runner.clone();
         let result = runner.catch_unwind(|| {
             let window = unsafe { self.create_window(window) };
             let window_data = unsafe { self.create_window_data(&window) };
             (window, window_data)
         });
+        #[cfg(test)]
+        crate::bands::trace::mark("WM_NCCREATE end");
 
         result.map(|(win, userdata)| {
-            self.runner.register_window(win.id());
+            let lifetime = self.runner.register_window(win.id());
+            win.window_state.lock().unwrap().lifetime = lifetime;
             self.window = Some(win);
             let userdata = Box::into_raw(Box::new(userdata));
             userdata as _
@@ -1652,13 +1793,37 @@ impl InitData<'_> {
 
         win.set_cursor(attributes.cursor);
 
+        // A `CHILD` window runs the rest of its configuration here, inside `WM_CREATE`, as before:
+        // it has no owner, no band and no level to apply first, a new child window stands at the
+        // bottom of its siblings, and its first show does not move it. After `WM_CREATE` returns,
+        // Windows reports a child window's size, the default minimum size it is created with,
+        // which a tail run after `CreateWindowExW` would deliver as an event before its first show.
+        if self.window_flags.contains(WindowFlags::CHILD) {
+            let win = self.window.as_ref().expect("failed window creation");
+            self.on_created(win);
+        }
+    }
+
+    /// The rest of the window's configuration, from its first show on, once: for a top-level
+    /// window after `CreateWindowExW` has returned and its creation-time level is applied, which a
+    /// show inside `WM_CREATE` would precede; for a `CHILD` window inside `WM_CREATE`
+    /// (`on_create`), as before.
+    fn on_created(&self, win: &Window) {
+        let attributes = &self.attributes;
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail", win.hwnd());
+
         // Set visible before setting the size to ensure the
         // attribute is correctly applied.
         win.set_visible(attributes.visible);
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail shown", win.hwnd());
 
         // Removes the minimize button from a modal dialog, see `set_enabled_buttons`.
         win.set_enabled_buttons(attributes.enabled_buttons);
 
+        #[cfg(test)]
+        crate::bands::trace::native("size", win.hwnd());
         let _ =
             win.request_surface_size(initial_surface_size(&self.attributes, win.scale_factor()));
 
@@ -1673,6 +1838,8 @@ impl InitData<'_> {
         // Dialogs are already positioned at creation, see `init`.
         let is_dialog = attributes.window_type == WindowType::Dialog;
         if let Some(position) = attributes.position.filter(|_| !is_dialog) {
+            #[cfg(test)]
+            crate::bands::trace::native("position", win.hwnd());
             win.set_outer_position(position);
         }
 
@@ -1690,6 +1857,8 @@ impl InitData<'_> {
         if let Some(corner) = self.win_attributes.corner_preference {
             win.set_corner_preference(corner);
         }
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail end", win.hwnd());
     }
 }
 unsafe fn init(
@@ -1793,7 +1962,7 @@ unsafe fn init(
             return Some((point.x, point.y));
         }
 
-        // The size the window gets in `on_create`.
+        // The size the window gets in `on_created`.
         let size = initial_surface_size(&attributes, scale_factor).to_physical::<u32>(scale_factor);
         let mut rect =
             RECT { left: 0, top: 0, right: size.width as i32, bottom: size.height as i32 };
@@ -1847,9 +2016,20 @@ unsafe fn init(
         return Err(os_error!(io::Error::last_os_error()).into());
     }
 
+    #[cfg(test)]
+    crate::bands::trace::mark("CreateWindowExW returned");
+
     // If the handle is non-null, then window creation must have succeeded, which means
     // that we *must* have populated the `InitData.window` field.
-    let win = initdata.window.unwrap();
+    let win = initdata.window.take().unwrap();
+
+    // A top-level window: its creation-time level, then the first show and the rest of the
+    // configuration, which the show must not precede. A `CHILD` window had them inside
+    // `WM_CREATE`, and its creation-time level gets no call.
+    if !window_flags.contains(WindowFlags::CHILD) {
+        crate::bands::bottom_at_creation(win.hwnd(), &win.window_state);
+        initdata.on_created(&win);
+    }
 
     let mut state = win.window_state_lock();
     if state.modal_owner.is_some()
@@ -1872,7 +2052,7 @@ unsafe fn init(
     Ok(win)
 }
 
-/// The surface size a new window gets in `InitData::on_create`: the requested size (800x600 by
+/// The surface size a new window gets in `InitData::on_created`: the requested size (800x600 by
 /// default), clamped to the min and max size. Also used to center a dialog over its parent before
 /// it is created, so both must agree.
 fn initial_surface_size(attributes: &WindowAttributes, scale_factor: f64) -> Size {
@@ -1927,6 +2107,40 @@ thread_local! {
 
 pub fn com_initialized() {
     COM_INITIALIZED.with(|_| {});
+}
+
+/// `ChangeDisplaySettingsExW` with `CDS_FULLSCREEN`: `device` to `mode`, or every display back to
+/// its registry mode with both null. The unit tests record the call instead, and never change a
+/// display's mode.
+unsafe fn change_display_settings(device: PCWSTR, mode: *const DEVMODEW) -> DISP_CHANGE {
+    #[cfg(test)]
+    {
+        let _ = device;
+        crate::bands::trace::call(crate::bands::trace::Call::ChangeDisplaySettings {
+            reset: mode.is_null(),
+        });
+        DISP_CHANGE_SUCCESSFUL
+    }
+    #[cfg(not(test))]
+    unsafe {
+        ChangeDisplaySettingsExW(device, mode, ptr::null_mut(), CDS_FULLSCREEN, ptr::null())
+    }
+}
+
+/// Puts the displays back in their registry modes when the window's own exclusive fullscreen
+/// request changed a display's mode ([`WindowState::display_mode_set`]), and forgets that it did.
+/// The call names no window, so it is made also for a window whose handle no longer names it.
+fn restore_display_mode(window_state: &Mutex<WindowState>) {
+    if !mem::take(&mut window_state.lock().unwrap().display_mode_set) {
+        return;
+    }
+    let res = unsafe { change_display_settings(ptr::null(), ptr::null()) };
+
+    debug_assert!(res != DISP_CHANGE_BADFLAGS);
+    debug_assert!(res != DISP_CHANGE_BADMODE);
+    debug_assert!(res != DISP_CHANGE_BADPARAM);
+    debug_assert!(res != DISP_CHANGE_FAILED);
+    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
 }
 
 // Reference Implementation:
@@ -2093,6 +2307,9 @@ unsafe fn apply_ime_request(hwnd: HWND, state: &Mutex<WindowState>, request: &Im
         }
     }
 }
+
+#[cfg(test)]
+mod creation_tests;
 
 #[cfg(test)]
 mod tests {
