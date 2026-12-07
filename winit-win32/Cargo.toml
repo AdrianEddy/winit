@@ -57,7 +57,10 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Com_Marshal"] }
+windows-sys = { workspace = true, features = [
+    "Win32_System_Com_Marshal",
+    "Win32_System_StationsAndDesktops",
+] }
 winit.workspace = true
 
 [package.metadata.docs.rs]

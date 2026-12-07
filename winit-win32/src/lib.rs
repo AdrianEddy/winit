@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod util;
+mod bands;
 mod clipboard_format;
 mod dark_mode;
 mod data_transfer;
@@ -19,6 +20,8 @@ mod keyboard;
 mod keyboard_layout;
 mod monitor;
 mod raw_input;
+#[cfg(test)]
+mod test_support;
 mod window;
 mod window_state;
 
