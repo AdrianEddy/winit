@@ -268,6 +268,8 @@ pub trait WindowExtWindows {
     /// From MSDN:
     /// - An owned window is always above its owner in the z-order. A window below its new owner is
     ///   placed right above it, not activated, and a window given a topmost owner is made topmost.
+    ///   Whether the window is below its owner is read from the z-order, which other processes can
+    ///   change while it is read; the window's place is not read back after it is placed.
     /// - The system automatically destroys an owned window when its owner is destroyed: leave the
     ///   window without an owner before its owner is destroyed if it is to outlive it.
     /// - An owned window is hidden when its owner is minimized.

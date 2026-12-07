@@ -573,11 +573,22 @@ pub(crate) fn owner_of(hwnd: HWND) -> io::Result<HWND> {
 ///    topmost window": a window placed above a topmost owner is topmost, and the owner stays so.
 ///    ("A non-topmost window can own a topmost window": a topmost window is above an owner that is
 ///    not, and stays where it is.)
-/// 3. The window is read back above its owner: a call can succeed and leave it elsewhere (a
-///    window's procedure can refuse its move in `WM_WINDOWPOSCHANGING`).
 ///
-/// Every call's result is checked; the first that fails, or a window not above its owner after
-/// step 2, is the error, naming its step, and the steps after it are not taken.
+///    Whether the window is below its owner is a best-effort reading, not a guarantee: a walk down
+///    the list of windows from the window ([`is_above`]), which other processes' windows can move
+///    under, as `GetWindow`'s documentation warns of a `GetWindow` loop ("risks being caught in an
+///    infinite loop or referencing a handle to a window that has been destroyed"). A window read
+///    above its owner is not moved, as a window created owned, which Windows places at the top of
+///    its band, is not. A walk that fails reads nothing, and the window is placed: placing it is
+///    right whether it was below its owner or above it. Another process's window moved at the
+///    right moment during the walk can make a window below its owner read as above it; it is then
+///    left there until either window's place in the z-order next changes.
+///
+/// The result is the calls' results, as their documentation gives them: "If the function succeeds,
+/// the return value is nonzero" (`SetWindowPos`). The order is not read back after the calls: a
+/// window's procedure that refuses its move in `WM_WINDOWPOSCHANGING` is the application's own, and
+/// a later move by another process is that process's. The first call that fails is the error,
+/// naming its step, and the steps after it are not taken.
 pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), RequestError> {
     let owner = match owner {
         Some(owner) => owner_for(hwnd, owner)?,
@@ -601,29 +612,23 @@ pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), Re
     if owner.is_null() {
         return Ok(());
     }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    let above = |what| is_above(hwnd, owner).map_err(|error| failed(what, error));
-    if !above("reading the window's place")? {
-        if unsafe { SetWindowPos(hwnd, owner, 0, 0, 0, 0, flags) } == 0 {
-            return Err(failed(
-                "placing the window right below its owner",
-                io::Error::last_os_error(),
-            ));
-        }
-        if unsafe { SetWindowPos(owner, hwnd, 0, 0, 0, 0, flags) } == 0 {
-            return Err(failed(
-                "placing the owner right below the window",
-                io::Error::last_os_error(),
-            ));
-        }
+    if !restacks(is_above(hwnd, owner)) {
+        return Ok(());
     }
-    if !above("reading the window's place after its restack")? {
-        return Err(os_error!(io::Error::other(
-            "the window is not above its owner after its restack"
-        ))
-        .into());
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if unsafe { SetWindowPos(hwnd, owner, 0, 0, 0, 0, flags) } == 0 {
+        return Err(failed("placing the window right below its owner", io::Error::last_os_error()));
+    }
+    if unsafe { SetWindowPos(owner, hwnd, 0, 0, 0, 0, flags) } == 0 {
+        return Err(failed("placing the owner right below the window", io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// Whether [`set_owner`] places a window right above its owner, given [`is_above`]'s reading of
+/// the window above its owner: unless it read so. A walk that failed read nothing.
+fn restacks(window_above_owner: io::Result<bool>) -> bool {
+    !matches!(window_above_owner, Ok(true))
 }
 
 /// The most windows a walk of the z-order steps through: "There is a theoretical limit of 65,536
@@ -633,7 +638,8 @@ const MOST_WINDOWS: usize = 65_536;
 /// Whether the window `upper` is above the window `lower` in the z-order: `lower` follows it in
 /// the list of windows (`GW_HWNDNEXT`). A `GetWindow` loop "risks being caught in an infinite loop
 /// or referencing a handle to a window that has been destroyed": the walk fails when a window it
-/// stands on is destroyed under it, or when it passes [`MOST_WINDOWS`].
+/// stands on is destroyed under it, or when it passes [`MOST_WINDOWS`]. Other processes move their
+/// windows while it walks, so the answer is a reading of the order, not a guarantee of it.
 pub(crate) fn is_above(upper: HWND, lower: HWND) -> io::Result<bool> {
     let mut next = upper;
     for _ in 0..MOST_WINDOWS {
@@ -1009,10 +1015,20 @@ mod tests {
         destroy(&[window, owner]);
     }
 
+    /// **A window read above its owner is left where it is; a walk that read nothing places it**:
+    /// the setter's decision, from [`is_above`]'s reading.
+    #[test]
+    fn a_window_is_placed_unless_it_was_read_above_its_owner() {
+        assert!(!restacks(Ok(true)), "read above its owner: left where it is");
+        assert!(restacks(Ok(false)), "read below its owner: placed");
+        let destroyed = io::Error::from_raw_os_error(1400);
+        assert!(restacks(Err(destroyed)), "a walk that failed read nothing: placed");
+    }
+
     /// Whether [`refusing_wndproc`] refuses z-order changes.
     static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// The window procedure of [`a_restack_the_windows_refuse_is_an_error`]'s windows: while
+    /// The window procedure of [`a_restack_the_windows_refuse_is_theirs`]'s windows: while
     /// [`REFUSING`] is set, every z-order change is refused (`SWP_NOZORDER` set in
     /// `WM_WINDOWPOSCHANGING`), and the call that asked for it still succeeds.
     unsafe extern "system" fn refusing_wndproc(
@@ -1033,11 +1049,12 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// **A restack that does not take is an error, and the owner is written**: every call
-    /// succeeds, but the windows' procedures refuse their moves, and the window is left below its
-    /// owner.
+    /// **A restack the windows' own procedures refuse is theirs**: every call succeeds, so the
+    /// setter does, with the owner written; the window is left below its owner, where its
+    /// procedure kept it. The setter's result is its calls' results, not a reading of the order
+    /// after them.
     #[test]
-    fn a_restack_the_windows_refuse_is_an_error() {
+    fn a_restack_the_windows_refuse_is_theirs() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
 
         let class = encode_wide("winit set_owner refusing window");
@@ -1076,7 +1093,7 @@ mod tests {
         REFUSING.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = unsafe { set_owner(window, Some(owner)) };
         REFUSING.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(result, Err(RequestError::Os(_))), "an error: {result:?}");
+        assert!(result.is_ok(), "the calls succeeded: {result:?}");
         assert_eq!(owner_of(window).unwrap(), owner, "the owner written");
         assert!(is_above(owner, window).unwrap(), "the window left below its owner");
         destroy(&[window, owner]);
