@@ -11,12 +11,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
-    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
-    WS_SYSMENU, WS_VISIBLE,
+    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE,
+    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 use winit_core::icon::Icon;
 use winit_core::keyboard::ModifiersState;
@@ -26,7 +25,7 @@ use winit_core::window::{
     WindowType,
 };
 
-use crate::{SelectedCursor, WindowAttributesWindows, event_loop, util};
+use crate::{SelectedCursor, WindowAttributesWindows, bands, event_loop, util};
 
 /// Contains information about states and the window that the callback is going to use.
 #[derive(Debug)]
@@ -101,6 +100,22 @@ pub(crate) struct WindowState {
     pub modal_owner_disabled: bool,
     /// The dialog's last seen outer position, used to compute the delta to move `modal_owner` by.
     pub last_outer_position: Option<(i32, i32)>,
+
+    /// The repair state: set by a level call that began writing, until a call's writes all succeed
+    /// and its read-back matches. Its classification of the windows of the family that winit did
+    /// not create is kept in the runner's [`bands::BandTable`], under each classified window.
+    pub owner_repair: bool,
+    /// Whether the window's always-on-bottom level is owed: set when its masked level becomes
+    /// always on bottom, and whenever the window, recorded always on bottom, is moved in the
+    /// z-order by anything but its own bottom call; cleared by a successful bottom call, or a
+    /// request for another level.
+    pub bottom_owed: bool,
+    /// The window's own bottom call while it runs, which tells its own `WM_WINDOWPOSCHANGED`,
+    /// whose move owes nothing.
+    pub bottom_call: BottomCall,
+    /// How often a move has owed the bottom level: a flag change applies the level its own moves
+    /// owed.
+    pub bottom_moves: u32,
 }
 
 #[derive(Clone)]
@@ -183,6 +198,9 @@ bitflags! {
         const ANCHORED = 1 << 23;
 
         const EXCLUSIVE_FULLSCREEN_OR_MASK = WindowFlags::ALWAYS_ON_TOP.bits();
+
+        /// Both level flags.
+        const LEVEL = WindowFlags::ALWAYS_ON_TOP.bits() | WindowFlags::ALWAYS_ON_BOTTOM.bits();
     }
 }
 
@@ -251,6 +269,11 @@ impl WindowState {
             modal_owner: None,
             modal_owner_disabled: false,
             last_outer_position: None,
+
+            owner_repair: false,
+            bottom_owed: false,
+            bottom_call: BottomCall::default(),
+            bottom_moves: 0,
         }
     }
 
@@ -267,7 +290,42 @@ impl WindowState {
         let new_flags = this.window_flags;
 
         drop(this);
-        old_flags.apply_diff(window, new_flags);
+        old_flags.apply_diff(window, new_flags, false);
+    }
+
+    /// A level request (`set_window_level`, `set_fullscreen`): the flag change, with the level
+    /// call at the level's place in it, even when no flag changes, and the level call's end (the
+    /// bottom level and the read-back) as its last calls. A level declined over a window of another
+    /// thread, or a call that failed, is then applied by the same request made again.
+    pub fn request_level<F>(this: MutexGuard<'_, Self>, window: HWND, f: F)
+    where
+        F: FnOnce(&mut WindowFlags),
+    {
+        if let Some(call) = Self::begin_level_request(this, window, f) {
+            bands::finish_level(call);
+        }
+    }
+
+    /// A level request whose end the caller runs, with [`bands::finish_level`], once its own later
+    /// calls that can move the window have run.
+    pub fn begin_level_request<F>(
+        mut this: MutexGuard<'_, Self>,
+        window: HWND,
+        f: F,
+    ) -> Option<bands::LevelCall>
+    where
+        F: FnOnce(&mut WindowFlags),
+    {
+        let old_flags = this.window_flags;
+        f(&mut this.window_flags);
+        let new_flags = this.window_flags;
+        // A child window keeps today's single call, and owes nothing.
+        if !new_flags.contains(WindowFlags::CHILD) {
+            this.bottom_owed = bottom_owed_after(old_flags, new_flags, this.bottom_owed);
+        }
+
+        drop(this);
+        old_flags.apply_diff(window, new_flags, true)
     }
 
     pub fn set_window_flags_in_place<F>(&mut self, f: F)
@@ -320,7 +378,8 @@ impl MouseProperties {
 }
 
 impl WindowFlags {
-    fn mask(mut self) -> WindowFlags {
+    /// The flags as applied: exclusive fullscreen puts the window always on top.
+    pub(crate) fn mask(mut self) -> WindowFlags {
         if self.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN) {
             self |= WindowFlags::EXCLUSIVE_FULLSCREEN_OR_MASK;
         }
@@ -406,67 +465,68 @@ impl WindowFlags {
         (style, style_ex)
     }
 
-    /// Adjust the window client rectangle to the return value, if present.
-    fn apply_diff(mut self, window: HWND, mut new: WindowFlags) {
+    /// Applies the change from `self` to `new` to the window. A level request (`level_request`)
+    /// runs the level call even when no flag changes: its bands and knit at the level's place; its
+    /// end, the bottom level and read-back, is returned for the caller to run last.
+    fn apply_diff(
+        mut self,
+        window: HWND,
+        mut new: WindowFlags,
+        level_request: bool,
+    ) -> Option<bands::LevelCall> {
         self = self.mask();
         new = new.mask();
 
         let mut diff = self ^ new;
 
         if diff == WindowFlags::empty() {
-            return;
+            return if level_request { apply_level(window, new, diff) } else { None };
         }
 
-        if new.contains(WindowFlags::VISIBLE) {
+        // The moves that owed an always-on-bottom window's level so far: this change applies the
+        // level its own moves owe, at its end.
+        let bottom_moves = (!level_request
+            && !new.contains(WindowFlags::CHILD)
+            && (new & WindowFlags::LEVEL) == WindowFlags::ALWAYS_ON_BOTTOM)
+            .then(|| bands::bottom_moves(window))
+            .flatten();
+
+        // Only a change of visibility shows the window: a show at every flag change would activate
+        // a window marked active each time, lift its owner past unrelated windows, and wait on the
+        // thread of any window of its family.
+        let shown = diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE);
+        if shown {
             let flag = show_command(
                 self.contains(WindowFlags::VISIBLE),
                 new.contains(WindowFlags::MARKER_ACTIVATE),
             );
-            unsafe {
-                ShowWindow(window, flag);
-            }
+            bands::sys::show_window(window, flag);
         }
 
-        if diff.intersects(WindowFlags::ALWAYS_ON_TOP | WindowFlags::ALWAYS_ON_BOTTOM) {
-            unsafe {
-                SetWindowPos(
-                    window,
-                    match (
-                        new.contains(WindowFlags::ALWAYS_ON_TOP),
-                        new.contains(WindowFlags::ALWAYS_ON_BOTTOM),
-                    ) {
-                        (true, false) => HWND_TOPMOST,
-                        (false, false) => HWND_NOTOPMOST,
-                        (false, true) => HWND_BOTTOM,
-                        (true, true) => unreachable!(),
-                    },
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                InvalidateRgn(window, ptr::null_mut(), false.into());
+        let mut level = if level_request { apply_level(window, new, diff) } else { None };
+        // An activation after the level call's writes can hand the default IME window over.
+        let activated = |level: &mut Option<bands::LevelCall>| {
+            if let Some(level) = level {
+                level.mark_activation();
             }
-        }
+        };
 
         // Read after the show above, which may have restored the window already.
         let zoomed_at_show = diff.contains(WindowFlags::VISIBLE)
             && new.contains(WindowFlags::VISIBLE)
             && unsafe { IsZoomed(window) } != 0;
         if let Some(command) = maximize_command(diff, new, zoomed_at_show) {
-            unsafe {
-                ShowWindow(window, command);
-            }
+            // `SW_MAXIMIZE` and `SW_RESTORE` activate the window.
+            bands::sys::show_window(window, command);
+            activated(&mut level);
         }
 
         // Minimize operations should execute after maximize for proper window animations
         if diff.contains(WindowFlags::MINIMIZED) {
-            unsafe {
-                ShowWindow(window, match new.contains(WindowFlags::MINIMIZED) {
-                    true => SW_MINIMIZE,
-                    false => SW_RESTORE,
-                });
+            let minimized = new.contains(WindowFlags::MINIMIZED);
+            bands::sys::show_window(window, if minimized { SW_MINIMIZE } else { SW_RESTORE });
+            if !minimized {
+                activated(&mut level);
             }
 
             diff.remove(WindowFlags::MINIMIZED);
@@ -481,10 +541,9 @@ impl WindowFlags {
             }
         }
 
+        // Also puts a hidden window back out of sight after the minimize block's restore.
         if !new.contains(WindowFlags::VISIBLE) {
-            unsafe {
-                ShowWindow(window, SW_HIDE);
-            }
+            bands::sys::show_window(window, SW_HIDE);
         }
 
         if diff != WindowFlags::empty() {
@@ -509,20 +568,30 @@ impl WindowFlags {
 
                 let mut flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
 
-                // We generally don't want style changes here to affect window
-                // focus, but for fullscreen windows they must be activated
-                // (i.e. focused) so that they appear on top of the taskbar
-                if !new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
-                    && !new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN)
-                {
+                // We generally don't want style changes here to affect window focus, but a window
+                // entering fullscreen must be activated (i.e. focused) so that it appears on top of
+                // the taskbar. Only then: any other change would activate a fullscreen window that
+                // is not active.
+                if !activates_fullscreen(self, new) {
                     flags |= SWP_NOACTIVATE;
+                } else {
+                    activated(&mut level);
                 }
 
                 // Refresh the window frame
-                SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, flags);
+                bands::sys::set_window_pos(window, ptr::null_mut(), flags);
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
             }
         }
+
+        // The bottom level, after every show and the frame refresh, so nothing later in this change
+        // lifts the window again. A level request's, and its read-back, are the caller's to run.
+        if level.is_none()
+            && let Some(moves) = bottom_moves
+        {
+            bands::bottom_after_change(window, moves, shown);
+        }
+        level
     }
 
     pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
@@ -676,6 +745,148 @@ pub(crate) fn show_command(visible: bool, activate: bool) -> SHOW_WINDOW_CMD {
     }
 }
 
+/// The level part of a level request, from the masked flags `new` and their change `diff`. A
+/// top-level window gets the level call's bands and knit ([`bands::begin_level`]), whose end the
+/// caller runs last. A child window gets one call when its level changes: its `WS_EX_TOPMOST` does
+/// not follow a band call, so there is no band to read back, and in exclusive fullscreen both level
+/// flags put it on top.
+fn apply_level(window: HWND, new: WindowFlags, diff: WindowFlags) -> Option<bands::LevelCall> {
+    let changed = diff.intersects(WindowFlags::LEVEL);
+    // A child window gets the single call. Once the event loop is dropped, the table and its
+    // subclasses are gone, and a top-level window gets no call: the single call would be today's
+    // group call, which undoes the bands and can wait on another thread. The level stays recorded.
+    let call = if !new.contains(WindowFlags::CHILD) {
+        if bands::loop_dropped(window) {
+            let id = window as isize;
+            tracing::warn!("window level of {id:x}: not applied after the event loop");
+            None
+        } else {
+            bands::begin_level(window)
+        }
+    } else {
+        if changed {
+            let after = match (
+                new.contains(WindowFlags::ALWAYS_ON_TOP),
+                new.contains(WindowFlags::ALWAYS_ON_BOTTOM),
+            ) {
+                (true, _) => HWND_TOPMOST,
+                (false, false) => HWND_NOTOPMOST,
+                (false, true) => HWND_BOTTOM,
+            };
+            bands::sys::set_window_pos(window, after, bands::SINGLE_CALL);
+        }
+        None
+    };
+    if changed {
+        unsafe { InvalidateRgn(window, ptr::null_mut(), false.into()) };
+    }
+    call
+}
+
+/// Whether the frame refresh of a change from `old` to `new` activates the window: when a
+/// fullscreen flag enters, entering fullscreen or switching between exclusive and borderless. "If
+/// this flag [`SWP_NOACTIVATE`] is not set, the window is activated and moved to the top of either
+/// the topmost or non-topmost group".
+pub(crate) fn activates_fullscreen(old: WindowFlags, new: WindowFlags) -> bool {
+    let fullscreen =
+        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN;
+    !((new & fullscreen) - (old & fullscreen)).is_empty()
+}
+
+/// The window's own bottom call while it runs: the window's `WM_WINDOWPOSCHANGING` and
+/// `WM_WINDOWPOSCHANGED` messages, recorded as winit's procedure receives them. A message whose
+/// flags carry `SWP_NOZORDER` cannot move the window off the bottom and is left out: a nested call
+/// that moves no window in the z-order, or the `WM_WINDOWPOSCHANGED` of a frame change a procedure
+/// added. At the call's end the call owes nothing only when what remains is exactly the call's
+/// own: one `WM_WINDOWPOSCHANGING` that moves the window to `HWND_BOTTOM`, followed either by
+/// nothing (a window already at the bottom gets that message alone and is not moved) or by one
+/// `WM_WINDOWPOSCHANGED` with the same move. Anything else leaves the level owed: a z-order move a
+/// window procedure makes inside the call's messages, before or after passing them on; a
+/// procedure above winit's that vetoes or redirects the call's move before passing the message
+/// on; a redirect made after passing it on that moves the window; no message at all. What winit's
+/// procedure never receives it cannot see: a veto, or a redirect to where the window already
+/// stands, made after passing the message on, or some of the messages withheld from it.
+///
+/// A record of the messages and not their order: winit's procedure sees them in the order the
+/// procedures above it pass them on, so a procedure that moves the window before passing the
+/// call's own `WM_WINDOWPOSCHANGED` on looks the same as a move nested inside the call's
+/// `WM_WINDOWPOSCHANGING`, though the first leaves the window at the top and the second at the
+/// bottom. The call carries `SWP_NOOWNERZORDER`, so its own messages read `HWND_BOTTOM` as
+/// `WINDOWPOS.hwndInsertAfter` also when the window owns the thread's default IME window (without
+/// it, Windows reports that window there).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BottomCall {
+    running: bool,
+    changing: u32,
+    changed: u32,
+    /// Every z-order move recorded was to `HWND_BOTTOM`.
+    to_bottom: bool,
+}
+
+impl BottomCall {
+    pub(crate) fn start(&mut self) {
+        *self = BottomCall { running: true, to_bottom: true, ..BottomCall::default() };
+    }
+
+    /// Ends the call: whether the window's position messages during it were the call's own.
+    pub(crate) fn end(&mut self) -> bool {
+        let own = self.changing == 1 && self.changed <= 1 && self.to_bottom;
+        *self = BottomCall::default();
+        own
+    }
+
+    /// A `WM_WINDOWPOSCHANGING` of the window, which moves it in the z-order if `z_move` (its
+    /// flags lack `SWP_NOZORDER`), to `HWND_BOTTOM` if `to_bottom`.
+    pub(crate) fn changing(&mut self, z_move: bool, to_bottom: bool) {
+        if self.running && z_move {
+            self.changing += 1;
+            self.to_bottom &= to_bottom;
+        }
+    }
+
+    /// A `WM_WINDOWPOSCHANGED` of the window, whose move owes the level by the move rule if
+    /// `owes`, and moves the window in the z-order if `z_move`, to `HWND_BOTTOM` if `to_bottom`:
+    /// whether the level is owed now. During the call the record decides, at its end.
+    pub(crate) fn changed(&mut self, owes: bool, z_move: bool, to_bottom: bool) -> bool {
+        if !self.running {
+            return owes;
+        }
+        if z_move {
+            self.changed += 1;
+            self.to_bottom &= to_bottom;
+        }
+        false
+    }
+}
+
+/// Whether a move of the window, a `WM_WINDOWPOSCHANGED` whose `WINDOWPOS.flags` are `swp_flags`,
+/// owes its always-on-bottom level again: a change of its place in the z-order (no
+/// `SWP_NOZORDER`) while it is recorded always on bottom. That covers its shows, its maximize and
+/// restore, a band change, a placement, and a move Windows makes with a window it owns. A child
+/// window owes nothing. During the window's own bottom call, [`BottomCall`] decides when.
+pub(crate) fn bottom_owed_by_move(flags: WindowFlags, swp_flags: u32) -> bool {
+    swp_flags & SWP_NOZORDER == 0
+        && flags.contains(WindowFlags::ALWAYS_ON_BOTTOM)
+        && !flags.contains(WindowFlags::CHILD)
+}
+
+/// Whether the always-on-bottom level is owed after a level request changes the flags from `old` to
+/// `new`, given whether it was (`owed`). It is owed again when the masked level becomes always on
+/// bottom, which leaving exclusive fullscreen also does; a request for another level clears it; and
+/// anything else, an equal request or exclusive fullscreen included, keeps it.
+pub(crate) fn bottom_owed_after(old: WindowFlags, new: WindowFlags, owed: bool) -> bool {
+    if (old & WindowFlags::LEVEL) != (new & WindowFlags::LEVEL)
+        && !new.contains(WindowFlags::ALWAYS_ON_BOTTOM)
+    {
+        return false;
+    }
+    let masked = |flags: WindowFlags| flags.mask() & WindowFlags::LEVEL;
+    if masked(old) != masked(new) && masked(new) == WindowFlags::ALWAYS_ON_BOTTOM {
+        return true;
+    }
+    owed
+}
+
 /// The style `apply_diff` writes to a hidden window: `style`, the flags' own, with the window's
 /// live `WS_MAXIMIZE` bit (`live`) in place of the maximized flag's. A hidden window is maximized
 /// or restored at its show ([`maximize_command`]), so its bit changes only there, with its
@@ -745,6 +956,9 @@ pub(crate) fn report_needed(
 ) -> bool {
     !((new ^ reported) & considered).is_empty()
 }
+
+#[cfg(test)]
+mod level_tests;
 
 #[cfg(test)]
 mod tests {
@@ -880,14 +1094,14 @@ mod tests {
 
         let window = util::hidden_window(style, ex_style);
         let made = rect(window);
-        flags.apply_diff(window, flags | WindowFlags::MAXIMIZED);
+        flags.apply_diff(window, flags | WindowFlags::MAXIMIZED, false);
         assert!(!zoomed(window), "maximized while hidden: not zoomed yet");
         assert_eq!(rect(window), made, "maximized while hidden: its rectangle kept");
         unsafe { DestroyWindow(window) };
 
         let window = util::hidden_window(style | WS_MAXIMIZE, ex_style);
         assert!(zoomed(window), "gate: made maximized");
-        (flags | WindowFlags::MAXIMIZED).apply_diff(window, flags);
+        (flags | WindowFlags::MAXIMIZED).apply_diff(window, flags, false);
         assert!(zoomed(window), "restored while hidden: still zoomed");
         unsafe { DestroyWindow(window) };
     }

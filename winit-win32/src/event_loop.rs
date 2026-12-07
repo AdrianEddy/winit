@@ -3,11 +3,12 @@
 mod runner;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, mem, panic, ptr};
 
@@ -440,7 +441,13 @@ impl EventLoopProvider for EventLoop {
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
+        // The flag is set under the lock a request from another thread holds from its read of the
+        // flag to its post: such a post is made before the message window goes, or not at all. The
+        // requests queued for the loop that it never ran go with it.
+        self.runner.equal_requests.end();
         self.runner.data_transfer().flush_clipboard_blocking();
+        // The level calls' entries end with the loop, and the subclasses that keep them with them.
+        self.runner.bands.end();
 
         unsafe {
             DestroyWindow(self.runner.thread_msg_target);
@@ -864,16 +871,88 @@ fn wait_for_messages_impl(
     }
 }
 
+/// An equal level request another thread queued for the event loop.
+type EqualRequest = Box<dyn FnOnce() + Send>;
+
+/// The equal level requests other threads queue for the event loop, which owns them, and the flag
+/// its drop sets ([`EventLoopThreadExecutor::execute_unless_dropped`]).
+#[derive(Default)]
+pub(crate) struct EqualRequests {
+    /// The `EventLoop` was dropped, and its message window with it. The lock holds only the flag,
+    /// so a panic under it leaves nothing half-written: its poisoning is ignored.
+    dropped: Mutex<bool>,
+    /// The requests, run one per [`RUN_REQUEST_MSG_ID`] message.
+    queue: Mutex<VecDeque<EqualRequest>>,
+}
+
+impl EqualRequests {
+    fn dropped(&self) -> MutexGuard<'_, bool> {
+        self.dropped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn queue(&self) -> MutexGuard<'_, VecDeque<EqualRequest>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The loop's drop: sets the flag, then drops the requests the loop never ran, with what they
+    /// captured.
+    fn end(&self) {
+        *self.dropped() = true;
+        let queued = mem::take(&mut *self.queue());
+        drop(queued);
+    }
+}
+
+impl fmt::Debug for EqualRequests {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EqualRequests").field("dropped", &*self.dropped()).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct EventLoopThreadExecutor {
     thread_id: u32,
     target_window: HWND,
+    equal_requests: Arc<EqualRequests>,
 }
 
 unsafe impl Send for EventLoopThreadExecutor {}
 unsafe impl Sync for EventLoopThreadExecutor {}
 
 impl EventLoopThreadExecutor {
+    /// Runs an equal level request in the event loop thread, unless the event loop was dropped:
+    /// then nothing runs or is queued. On that thread it runs at once. From another thread it is
+    /// queued in [`EqualRequests`], which the loop owns, and a message posted to `target_window`
+    /// tells the loop to run it. The flag is read and the request queued and posted under one lock,
+    /// which the drop takes to set the flag before it destroys `target_window`, so the post never
+    /// meets a destroyed window; the drop then drops the requests the loop never ran.
+    pub(super) fn execute_unless_dropped(&self, request: impl FnOnce() + Send + 'static) {
+        let requests = &self.equal_requests;
+        if self.in_event_loop_thread() {
+            // The drop runs on this thread, so it cannot come between the read and the call.
+            let dropped = *requests.dropped();
+            if !dropped {
+                request();
+            }
+            return;
+        }
+        let dropped = requests.dropped();
+        if *dropped {
+            return;
+        }
+        #[cfg(test)]
+        crate::bands::trace::before_post();
+        requests.queue().push_back(Box::new(request));
+        let message = RUN_REQUEST_MSG_ID.get();
+        let posted = unsafe { PostMessageW(self.target_window, message, 0, 0) } != false.into();
+        if !posted {
+            // One message per request: the loop would never run this one in its turn.
+            requests.queue().pop_back();
+        }
+        drop(dropped);
+        assert!(posted, "PostMessage failed; is the messages queue full?");
+    }
+
     /// Check to see if we're in the parent event loop's thread.
     pub(super) fn in_event_loop_thread(&self) -> bool {
         let cur_thread_id = unsafe { GetCurrentThreadId() };
@@ -986,6 +1065,9 @@ static USER_EVENT_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::WakeupMsg\0
 // WPARAM contains a Box<Box<dyn FnMut()>> that must be retrieved with `Box::from_raw`,
 // and LPARAM is unused.
 static EXEC_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::ExecMsg\0");
+// Message sent when another thread queued an equal level request in the loop's `EqualRequests`:
+// the loop runs the first one queued. WPARAM and LPARAM are unused.
+static RUN_REQUEST_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::RunRequestMsg\0");
 // Message sent by a `Window` when it wants to be destroyed by the main thread.
 // WPARAM and LPARAM are unused.
 pub(crate) static DESTROY_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::DestroyMsg\0");
@@ -1285,8 +1367,13 @@ pub(super) unsafe extern "system" fn public_window_callback(
             let initdata = createstruct.lpCreateParams;
             let initdata = &mut *(initdata as *mut InitData<'_>);
 
+            #[cfg(test)]
+            crate::bands::trace::mark_window("WM_CREATE", window);
             initdata.on_create();
-            return DefWindowProcW(window, msg, wparam, lparam);
+            let result = DefWindowProcW(window, msg, wparam, lparam);
+            #[cfg(test)]
+            crate::bands::trace::mark_window("WM_CREATE end", window);
+            return result;
         },
         (0, _) => return unsafe { DefWindowProcW(window, msg, wparam, lparam) },
         _ => userdata as *mut WindowData,
@@ -1461,6 +1548,9 @@ unsafe fn public_window_callback_inner(
 
         WM_NCDESTROY => {
             unsafe { util::set_window_long(window, GWL_USERDATA, 0) };
+            // The level calls' entries that name the window go with it, before its handle can be
+            // reused.
+            userdata.event_loop_runner.bands.forget(window);
             userdata.event_loop_runner.unregister_window(WindowId::from_raw(window as usize));
             userdata.userdata_removed.set(true);
             result = ProcResult::Value(0);
@@ -1496,6 +1586,13 @@ unsafe fn public_window_callback_inner(
         },
         WM_WINDOWPOSCHANGING => {
             let mut window_state = userdata.window_state_lock();
+            {
+                use windows_sys::Win32::UI::WindowsAndMessaging::HWND_BOTTOM;
+                let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+                let z_move = pos.flags & SWP_NOZORDER == 0;
+                let to_bottom = z_move && pos.hwndInsertAfter == HWND_BOTTOM;
+                window_state.bottom_call.changing(z_move, to_bottom);
+            }
             if let Some(ref mut fullscreen) = window_state.fullscreen {
                 let window_pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
                 let new_rect = RECT {
@@ -1583,6 +1680,22 @@ unsafe fn public_window_callback_inner(
             use winit_core::event::WindowEvent::Moved;
 
             let windowpos = lparam as *const WINDOWPOS;
+
+            // An always-on-bottom window moved in the z-order by anything but its own bottom call
+            // owes its level again; while the bottom call runs, its messages are counted
+            // ([`window_state::BottomCall`]).
+            {
+                let mut state = userdata.window_state_lock();
+                use windows_sys::Win32::UI::WindowsAndMessaging::HWND_BOTTOM;
+                let pos = unsafe { &*windowpos };
+                let owes = window_state::bottom_owed_by_move(state.window_flags, pos.flags);
+                let z_move = pos.flags & SWP_NOZORDER == 0;
+                let to_bottom = z_move && pos.hwndInsertAfter == HWND_BOTTOM;
+                if state.bottom_call.changed(owes, z_move, to_bottom) {
+                    state.bottom_owed = true;
+                    state.bottom_moves = state.bottom_moves.wrapping_add(1);
+                }
+            }
 
             // The inset of the window's normal frame, which `surface_position` answers while the
             // window is minimized, at its normal placement (`outer_position`). Read only when this
@@ -2768,6 +2881,13 @@ unsafe extern "system" fn thread_event_target_callback(
         _ if msg == EXEC_MSG_ID.get() => {
             let mut function: ThreadExecFn = unsafe { Box::from_raw(wparam as *mut _) };
             function();
+            0
+        },
+        _ if msg == RUN_REQUEST_MSG_ID.get() => {
+            let request = userdata.event_loop_runner.equal_requests.queue().pop_front();
+            if let Some(request) = request {
+                request();
+            }
             0
         },
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },

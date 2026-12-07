@@ -18,11 +18,12 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
+#[cfg(not(test))]
+use windows_sys::Win32::Graphics::Gdi::{CDS_FULLSCREEN, ChangeDisplaySettingsExW};
 use windows_sys::Win32::Graphics::Gdi::{
-    CDS_FULLSCREEN, ChangeDisplaySettingsExW, ClientToScreen, CreateRectRgn, CreateSolidBrush,
-    DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
-    DISP_CHANGE_SUCCESSFUL, DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow,
-    ScreenToClient,
+    ClientToScreen, CreateRectRgn, CreateSolidBrush, DEVMODEW, DISP_CHANGE, DISP_CHANGE_BADFLAGS,
+    DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL,
+    DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow, ScreenToClient,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -125,6 +126,11 @@ impl Window {
         self.window_state.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> MutexGuard<'_, WindowState> {
+        self.window_state_lock()
+    }
+
     // If the window is anchored the position is relative to the parent window and not
     // relative to the screen. Therefore we have to translate it from the parent
     // coordinate system to the display coordinate system
@@ -221,6 +227,22 @@ impl Window {
     pub fn set_skip_taskbar(&self, skip: bool) {
         self.window_state_lock().skip_taskbar = skip;
         unsafe { set_skip_taskbar(self.hwnd(), skip) };
+    }
+
+    /// A level request that changes no flag: the level reconciler alone, on the event loop thread,
+    /// queued for the loop from another thread. Once the event loop is dropped nothing runs or is
+    /// queued, and the drop drops the requests it never ran.
+    fn request_equal_level(&self) {
+        let window = self.window;
+        let window_state = Arc::clone(&self.window_state);
+        #[cfg(test)]
+        let token = crate::bands::trace::RequestToken;
+        self.thread_executor.execute_unless_dropped(move || {
+            let _ = &window;
+            #[cfg(test)]
+            let _ = &token;
+            WindowState::request_level(window_state.lock().unwrap(), window.hwnd(), |_| {});
+        });
     }
 
     pub fn set_undecorated_shadow(&self, shadow: bool) {
@@ -990,14 +1012,23 @@ impl CoreWindow for Window {
         let mut window_state_lock = window_state.lock().unwrap();
         let old_fullscreen = window_state_lock.fullscreen.clone();
 
+        // An equal request changes no flag, but its level is applied again, as an equal
+        // `set_window_level` would: a promotion declined or failed before is applied now. Without
+        // the lock, which the level's calls take, and on the event loop thread.
         match (&old_fullscreen, &fullscreen) {
             // Return if we already are in the same fullscreen mode
-            _ if old_fullscreen == fullscreen => return,
+            _ if old_fullscreen == fullscreen => {
+                drop(window_state_lock);
+                self.request_equal_level();
+                return;
+            },
             // Return if saved Borderless(monitor) is the same as current monitor when requested
             // fullscreen is Borderless(None)
             (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
                 if monitor.native_id() == monitor::current_monitor(window.hwnd()).native_id() =>
             {
+                drop(window_state_lock);
+                self.request_equal_level();
                 return;
             },
             _ => {},
@@ -1021,12 +1052,9 @@ impl CoreWindow for Window {
                     let monitor_info = monitor::get_monitor_info(monitor.native_id() as _).unwrap();
 
                     let res = unsafe {
-                        ChangeDisplaySettingsExW(
+                        change_display_settings(
                             monitor_info.szDevice.as_ptr(),
                             &*video_mode.native_video_mode,
-                            ptr::null_mut(),
-                            CDS_FULLSCREEN,
-                            ptr::null(),
                         )
                     };
 
@@ -1037,15 +1065,7 @@ impl CoreWindow for Window {
                     assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
                 },
                 (Some(Fullscreen::Exclusive(..)), _) => {
-                    let res = unsafe {
-                        ChangeDisplaySettingsExW(
-                            ptr::null(),
-                            ptr::null(),
-                            ptr::null_mut(),
-                            CDS_FULLSCREEN,
-                            ptr::null(),
-                        )
-                    };
+                    let res = unsafe { change_display_settings(ptr::null(), ptr::null()) };
 
                     debug_assert!(res != DISP_CHANGE_BADFLAGS);
                     debug_assert!(res != DISP_CHANGE_BADMODE);
@@ -1069,8 +1089,10 @@ impl CoreWindow for Window {
                 PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
             }
 
-            // Update window style
-            WindowState::set_window_flags(window_state.lock().unwrap(), window.hwnd(), |f| {
+            // Update window style. Exclusive fullscreen puts the window always on top, so this is a
+            // level request too; its end runs last, after the calls below that can move the window.
+            let state = window_state.lock().unwrap();
+            let mut level = WindowState::begin_level_request(state, window.hwnd(), |f| {
                 f.set(
                     WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
                     matches!(fullscreen, Some(Fullscreen::Exclusive(_, _))),
@@ -1128,6 +1150,11 @@ impl CoreWindow for Window {
                         );
                         InvalidateRgn(window.hwnd(), ptr::null_mut(), false.into());
                     }
+                    // The bounds call activates the window, which can hand the default IME window
+                    // over.
+                    if let Some(level) = &mut level {
+                        level.mark_activation();
+                    }
                 },
                 None => {
                     let mut window_state_lock = window_state.lock().unwrap();
@@ -1137,6 +1164,11 @@ impl CoreWindow for Window {
                             SetWindowPlacement(window.hwnd(), &placement);
                             InvalidateRgn(window.hwnd(), ptr::null_mut(), false.into());
                         }
+                        // The restore applies the saved show command, which can activate the
+                        // window and hand the default IME window over.
+                        if let Some(level) = &mut level {
+                            level.mark_activation();
+                        }
                     }
                 },
             }
@@ -1145,6 +1177,14 @@ impl CoreWindow for Window {
             // it was sends no `WM_SIZE` to report it from.
             unsafe {
                 SendMessageW(window.hwnd(), event_loop::REPORT_STATE_MSG_ID.get(), 0, 0);
+            }
+
+            // The level request's bottom level and read-back, after the taskbar mark, the bounds
+            // call and the placement restore, any of which can move the window.
+            #[cfg(test)]
+            crate::bands::trace::mark("fullscreen moves done");
+            if let Some(level) = level {
+                crate::bands::finish_level(level);
             }
         });
     }
@@ -1172,7 +1212,7 @@ impl CoreWindow for Window {
 
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
-            WindowState::set_window_flags(window_state.lock().unwrap(), window.hwnd(), |f| {
+            WindowState::request_level(window_state.lock().unwrap(), window.hwnd(), |f| {
                 f.set(WindowFlags::ALWAYS_ON_TOP, level == WindowLevel::AlwaysOnTop);
                 f.set(WindowFlags::ALWAYS_ON_BOTTOM, level == WindowLevel::AlwaysOnBottom);
             });
@@ -1542,6 +1582,18 @@ impl InitData<'_> {
                 self.attributes.preferred_theme,
             );
             let window_state = Arc::new(Mutex::new(window_state));
+            // The flags start with the window's level, so this first change sends no level call
+            // inside `WM_NCCREATE`: always on top comes from the creation style's
+            // `WS_EX_TOPMOST`, and always on bottom, for a top-level window, from
+            // `bottom_at_creation`, once `CreateWindowExW` has returned. A `CHILD` window owes no
+            // level: "If the created window is a child window, its default position is at the
+            // bottom of the Z-order".
+            {
+                let mut state = window_state.lock().unwrap();
+                state.window_flags = self.window_flags & WindowFlags::LEVEL;
+                state.bottom_owed = !self.window_flags.contains(WindowFlags::CHILD)
+                    && (self.window_flags & WindowFlags::LEVEL) == WindowFlags::ALWAYS_ON_BOTTOM;
+            }
             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                 *f = self.window_flags
             });
@@ -1603,12 +1655,16 @@ impl InitData<'_> {
     // The user data will be registered for the window and can be accessed within the window event
     // callback.
     pub unsafe fn on_nccreate(&mut self, window: HWND) -> Option<isize> {
+        #[cfg(test)]
+        crate::bands::trace::mark("WM_NCCREATE");
         let runner = self.runner.clone();
         let result = runner.catch_unwind(|| {
             let window = unsafe { self.create_window(window) };
             let window_data = unsafe { self.create_window_data(&window) };
             (window, window_data)
         });
+        #[cfg(test)]
+        crate::bands::trace::mark("WM_NCCREATE end");
 
         result.map(|(win, userdata)| {
             self.runner.register_window(win.id());
@@ -1652,9 +1708,31 @@ impl InitData<'_> {
 
         win.set_cursor(attributes.cursor);
 
+        // A `CHILD` window runs the rest of its configuration here, inside `WM_CREATE`, as before:
+        // it has no owner, no band and no level to apply first, a new child window stands at the
+        // bottom of its siblings, and its first show does not move it. After `WM_CREATE` returns,
+        // Windows reports a child window's size, the default minimum size it is created with,
+        // which a tail run after `CreateWindowExW` would deliver as an event before its first show.
+        if self.window_flags.contains(WindowFlags::CHILD) {
+            let win = self.window.as_ref().expect("failed window creation");
+            self.on_created(win);
+        }
+    }
+
+    /// The rest of the window's configuration, from its first show on, once: for a top-level
+    /// window after `CreateWindowExW` has returned and its creation-time level is applied, which a
+    /// show inside `WM_CREATE` would precede; for a `CHILD` window inside `WM_CREATE`
+    /// (`on_create`), as before.
+    fn on_created(&self, win: &Window) {
+        let attributes = &self.attributes;
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail", win.hwnd());
+
         // Set visible before setting the size to ensure the
         // attribute is correctly applied.
         win.set_visible(attributes.visible);
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail shown", win.hwnd());
 
         // Removes the minimize button from a modal dialog, see `set_enabled_buttons`.
         win.set_enabled_buttons(attributes.enabled_buttons);
@@ -1690,6 +1768,8 @@ impl InitData<'_> {
         if let Some(corner) = self.win_attributes.corner_preference {
             win.set_corner_preference(corner);
         }
+        #[cfg(test)]
+        crate::bands::trace::mark_window("tail end", win.hwnd());
     }
 }
 unsafe fn init(
@@ -1793,7 +1873,7 @@ unsafe fn init(
             return Some((point.x, point.y));
         }
 
-        // The size the window gets in `on_create`.
+        // The size the window gets in `on_created`.
         let size = initial_surface_size(&attributes, scale_factor).to_physical::<u32>(scale_factor);
         let mut rect =
             RECT { left: 0, top: 0, right: size.width as i32, bottom: size.height as i32 };
@@ -1847,9 +1927,20 @@ unsafe fn init(
         return Err(os_error!(io::Error::last_os_error()).into());
     }
 
+    #[cfg(test)]
+    crate::bands::trace::mark("CreateWindowExW returned");
+
     // If the handle is non-null, then window creation must have succeeded, which means
     // that we *must* have populated the `InitData.window` field.
-    let win = initdata.window.unwrap();
+    let win = initdata.window.take().unwrap();
+
+    // A top-level window: its creation-time level, then the first show and the rest of the
+    // configuration, which the show must not precede. A `CHILD` window had them inside
+    // `WM_CREATE`, and its creation-time level gets no call.
+    if !window_flags.contains(WindowFlags::CHILD) {
+        crate::bands::bottom_at_creation(win.hwnd(), &win.window_state);
+        initdata.on_created(&win);
+    }
 
     let mut state = win.window_state_lock();
     if state.modal_owner.is_some()
@@ -1872,7 +1963,7 @@ unsafe fn init(
     Ok(win)
 }
 
-/// The surface size a new window gets in `InitData::on_create`: the requested size (800x600 by
+/// The surface size a new window gets in `InitData::on_created`: the requested size (800x600 by
 /// default), clamped to the min and max size. Also used to center a dialog over its parent before
 /// it is created, so both must agree.
 fn initial_surface_size(attributes: &WindowAttributes, scale_factor: f64) -> Size {
@@ -1927,6 +2018,24 @@ thread_local! {
 
 pub fn com_initialized() {
     COM_INITIALIZED.with(|_| {});
+}
+
+/// `ChangeDisplaySettingsExW` with `CDS_FULLSCREEN`: `device` to `mode`, or every display back to
+/// its registry mode with both null. The unit tests record the call instead, and never change a
+/// display's mode.
+unsafe fn change_display_settings(device: PCWSTR, mode: *const DEVMODEW) -> DISP_CHANGE {
+    #[cfg(test)]
+    {
+        let _ = device;
+        crate::bands::trace::call(crate::bands::trace::Call::ChangeDisplaySettings {
+            reset: mode.is_null(),
+        });
+        DISP_CHANGE_SUCCESSFUL
+    }
+    #[cfg(not(test))]
+    unsafe {
+        ChangeDisplaySettingsExW(device, mode, ptr::null_mut(), CDS_FULLSCREEN, ptr::null())
+    }
 }
 
 // Reference Implementation:
@@ -2093,6 +2202,9 @@ unsafe fn apply_ime_request(hwnd: HWND, state: &Mutex<WindowState>, request: &Im
         }
     }
 }
+
+#[cfg(test)]
+mod creation_tests;
 
 #[cfg(test)]
 mod tests {
