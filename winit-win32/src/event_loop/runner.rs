@@ -19,7 +19,8 @@ use winit_core::event::{DeviceEvent, DeviceId, StartCause, SurfaceSizeWriter, Wi
 use winit_core::event_loop::ActiveEventLoop as RootActiveEventLoop;
 use winit_core::window::WindowId;
 
-use super::{ActiveEventLoop, ControlFlow, EventLoopThreadExecutor};
+use super::{ActiveEventLoop, ControlFlow, EqualRequests, EventLoopThreadExecutor};
+use crate::bands::{BandTable, Lifetime};
 use crate::data_transfer::{
     DataTransferState, DropEffect, DropSource, SourceDataObject, drop_effect_to_dnd_action,
 };
@@ -65,8 +66,16 @@ pub(crate) struct EventLoopRunner {
     /// The in-progress drag-and-drop and clipboard transfers.
     data_transfer: DataTransferState,
 
-    /// All currently-open windows, for events that are not tied to a single window.
-    windows: RefCell<Vec<WindowId>>,
+    /// All currently-open windows, for events that are not tied to a single window, each with its
+    /// lifetime ([`Lifetime`]).
+    windows: RefCell<Vec<(WindowId, Lifetime)>>,
+
+    /// The level calls' owed placements and repair classifications of this thread's windows.
+    pub(crate) bands: Rc<BandTable>,
+
+    /// The equal level requests other threads queue for the loop, and the flag the `EventLoop`'s
+    /// drop sets first.
+    pub(crate) equal_requests: Arc<EqualRequests>,
 
     /// `Some(_)` while `start_drag` has `DoDragDrop` on the call stack.
     pub(crate) source_drag: Cell<Option<SourceDrag>>,
@@ -139,6 +148,8 @@ impl EventLoopRunner {
             event_buffer: RefCell::new(VecDeque::new()),
             data_transfer: DataTransferState::default(),
             windows: RefCell::new(Vec::new()),
+            bands: Rc::default(),
+            equal_requests: Arc::default(),
             source_drag: Cell::new(None),
             pending_drag: RefCell::new(None),
             pending_drag_cleanup: Cell::new(None),
@@ -215,22 +226,48 @@ impl EventLoopRunner {
         &self.data_transfer
     }
 
-    pub(crate) fn register_window(&self, id: WindowId) {
-        self.windows.borrow_mut().push(id);
+    /// Registers the window `id`, with a lifetime of its own ([`Lifetime`]), which it returns.
+    pub(crate) fn register_window(&self, id: WindowId) -> Lifetime {
+        let lifetime = self.bands.new_lifetime();
+        self.windows.borrow_mut().push((id, lifetime));
+        lifetime
     }
 
     pub(crate) fn unregister_window(&self, id: WindowId) {
-        self.windows.borrow_mut().retain(|window| *window != id);
+        self.windows.borrow_mut().retain(|&(window, _)| window != id);
+    }
+
+    /// Whether the window is one of this loop's windows.
+    pub(crate) fn is_registered(&self, id: WindowId) -> bool {
+        self.lifetime(id).is_some()
+    }
+
+    /// The lifetime of the window the handle `id` names, while it is registered.
+    pub(crate) fn lifetime(&self, id: WindowId) -> Option<Lifetime> {
+        let windows = self.windows.borrow();
+        windows.iter().find(|&&(window, _)| window == id).map(|&(_, lifetime)| lifetime)
+    }
+
+    /// Gives the registered window `id` a new lifetime, as the window that reuses its handle, its
+    /// `WindowData` at the same address, would have. For the tests.
+    #[cfg(test)]
+    pub(crate) fn register_again(&self, id: WindowId) -> Lifetime {
+        let lifetime = self.bands.new_lifetime();
+        let mut windows = self.windows.borrow_mut();
+        let entry = windows.iter_mut().find(|(window, _)| *window == id).expect("registered");
+        entry.1 = lifetime;
+        lifetime
     }
 
     pub(super) fn clipboard_window(&self) -> Option<WindowId> {
         let windows = self.windows.borrow();
+        let registered = |id: &WindowId| windows.iter().any(|&(window, _)| window == *id);
 
         [unsafe { GetFocus() }, unsafe { GetForegroundWindow() }]
             .into_iter()
             .map(|hwnd| WindowId::from_raw(hwnd as usize))
-            .find(|id| windows.contains(id))
-            .or_else(|| windows.first().copied())
+            .find(registered)
+            .or_else(|| windows.first().map(|&(window, _)| window))
     }
 
     /// Associate the application's event handler with the runner.
@@ -283,6 +320,8 @@ impl EventLoopRunner {
             event_buffer: _,
             data_transfer,
             windows: _,
+            bands: _,
+            equal_requests: _,
             source_drag,
             pending_drag,
             pending_drag_cleanup,
@@ -372,7 +411,11 @@ impl EventLoopRunner {
 
     #[inline(always)]
     pub(crate) fn create_thread_executor(&self) -> EventLoopThreadExecutor {
-        EventLoopThreadExecutor { thread_id: self.thread_id, target_window: self.thread_msg_target }
+        EventLoopThreadExecutor {
+            thread_id: self.thread_id,
+            target_window: self.thread_msg_target,
+            equal_requests: self.equal_requests.clone(),
+        }
     }
 }
 
