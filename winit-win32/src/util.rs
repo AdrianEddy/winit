@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE,
     SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPlacement, SetWindowPos,
     ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWINFO, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-    WS_EX_TOOLWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 use winit_core::cursor::CursorIcon;
@@ -571,31 +571,50 @@ pub(crate) fn owner_of(hwnd: HWND) -> io::Result<HWND> {
 ///    owner window's position in the Z order" and leaves a moved window's owned windows where they
 ///    were), and "Any window (for example, a dialog box) owned by a topmost window is itself made a
 ///    topmost window": a window placed above a topmost owner is topmost, and the owner stays so.
-///    ("A non-topmost window can own a topmost window": a topmost window is above an owner that is
-///    not, and stays where it is.)
 ///
-///    Whether the window is below its owner is a best-effort reading, not a guarantee: a walk down
-///    the list of windows from the window ([`is_above`]), which other processes' windows can move
-///    under, as `GetWindow`'s documentation warns of a `GetWindow` loop ("risks being caught in an
-///    infinite loop or referencing a handle to a window that has been destroyed"). A window read
-///    above its owner is not moved, as a window created owned, which Windows places at the top of
-///    its band, is not. A walk that fails reads nothing, and the window is placed: placing it is
-///    right whether it was below its owner or above it. Another process's window moved at the
-///    right moment during the walk can make a window below its owner read as above it; it is then
-///    left there until either window's place in the z-order next changes.
+///    Whether the window is below its owner is decided by the two windows' bands when they differ
+///    ([`restacks`]): their `WS_EX_TOPMOST`, read before anything is written. Every topmost window
+///    is above every window that is not, so a window that is not topmost is below a topmost owner,
+///    and is placed; and a topmost window is above an owner that is not ("A non-topmost window can
+///    own a topmost window") and is left where it is: placed after that owner, it would leave its
+///    band ("If a topmost window is repositioned to the bottom (HWND_BOTTOM) of the Z order or
+///    after any non-topmost window, it is no longer topmost").
+///
+///    Within one band it is a best-effort reading, not a guarantee: a walk down the list of windows
+///    from the window ([`is_above`]), which other processes' windows can move under, as
+///    `GetWindow`'s documentation warns of a `GetWindow` loop ("risks being caught in an infinite
+///    loop or referencing a handle to a window that has been destroyed"). A window read above its
+///    owner is not moved, as a window created owned, which Windows places at the top of its band,
+///    is not. A walk that fails reads nothing, and the window is placed: within one band, placing
+///    it is right whether it was below its owner or above it. Another process's window moved at
+///    the right moment during the walk can make a window below its owner read as above it; it is
+///    then left there until either window's place in the z-order next changes.
 ///
 /// The result is the calls' results, as their documentation gives them: "If the function succeeds,
 /// the return value is nonzero" (`SetWindowPos`). The order is not read back after the calls: a
 /// window's procedure that refuses its move in `WM_WINDOWPOSCHANGING` is the application's own, and
 /// a later move by another process is that process's. The first call that fails is the error,
 /// naming its step, and the steps after it are not taken.
-pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), RequestError> {
+///
+/// `read` is the reading within one band: [`is_above`], or one a test sets.
+pub(crate) unsafe fn set_owner(
+    hwnd: HWND,
+    owner: Option<HWND>,
+    read: fn(HWND, HWND) -> io::Result<bool>,
+) -> Result<(), RequestError> {
     let owner = match owner {
         Some(owner) => owner_for(hwnd, owner)?,
         None => ptr::null_mut(),
     };
     let failed = |step: &str, error: io::Error| -> RequestError {
         os_error!(io::Error::new(error.kind(), format!("{step}: {error}"))).into()
+    };
+    let bands = if owner.is_null() {
+        None
+    } else {
+        let window = topmost(hwnd).map_err(|error| failed("reading the window's band", error))?;
+        let owner = topmost(owner).map_err(|error| failed("reading the owner's band", error))?;
+        Some((window, owner))
     };
     let current = owner_of(hwnd).map_err(|error| failed("reading the window's owner", error))?;
     if current != owner {
@@ -609,10 +628,10 @@ pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), Re
             }
         }
     }
-    if owner.is_null() {
+    let Some((window_topmost, owner_topmost)) = bands else {
         return Ok(());
-    }
-    if !restacks(is_above(hwnd, owner)) {
+    };
+    if !restacks(window_topmost, owner_topmost, || read(hwnd, owner)) {
         return Ok(());
     }
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -625,10 +644,36 @@ pub(crate) unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), Re
     Ok(())
 }
 
-/// Whether [`set_owner`] places a window right above its owner, given [`is_above`]'s reading of
-/// the window above its owner: unless it read so. A walk that failed read nothing.
-fn restacks(window_above_owner: io::Result<bool>) -> bool {
-    !matches!(window_above_owner, Ok(true))
+/// Whether [`set_owner`] places a window right above its owner. Across the bands the bands decide,
+/// and `read` is not called: a topmost window is above an owner that is not, and is left; a window
+/// that is not topmost is below a topmost owner, and is placed. Within one band, unless `read` (a
+/// walk, [`is_above`]) reads the window above its owner; a walk that failed read nothing.
+fn restacks(
+    window_topmost: bool,
+    owner_topmost: bool,
+    read: impl FnOnce() -> io::Result<bool>,
+) -> bool {
+    match (window_topmost, owner_topmost) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => !matches!(read(), Ok(true)),
+    }
+}
+
+/// Whether the window `hwnd` is in the topmost band: its extended style's `WS_EX_TOPMOST`, read
+/// with `GetWindowLongPtrW`, whose zero answer is told from a failure by the last error ("If the
+/// function fails, the return value is zero. To get extended error information, call
+/// GetLastError").
+pub(crate) fn topmost(hwnd: HWND) -> io::Result<bool> {
+    unsafe { SetLastError(0) };
+    let ex_style = unsafe { get_window_long(hwnd, GWL_EXSTYLE) } as u32;
+    if ex_style == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(0) {
+            return Err(error);
+        }
+    }
+    Ok(ex_style & WS_EX_TOPMOST != 0)
 }
 
 /// The most windows a walk of the z-order steps through: "There is a theoretical limit of 65,536
@@ -814,12 +859,14 @@ mod tests {
         unsafe { DestroyWindow(hwnd) };
     }
 
+    /// The setter as winit runs it: its reading within one band is the walk, [`is_above`].
+    unsafe fn set_owner(hwnd: HWND, owner: Option<HWND>) -> Result<(), RequestError> {
+        unsafe { super::set_owner(hwnd, owner, is_above) }
+    }
+
     /// Whether the window `hwnd` is in the topmost band (`WS_EX_TOPMOST`).
     fn is_topmost(hwnd: HWND) -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
-
-        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-        ex_style & WS_EX_TOPMOST != 0
+        topmost(hwnd).unwrap()
     }
 
     /// The windows of `hwnds` stand in this order, from the top, as the window list reads now.
@@ -971,8 +1018,6 @@ mod tests {
     /// owner keeps its band either way.
     #[test]
     fn a_window_given_a_topmost_owner_is_topmost_and_a_topmost_window_stays() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
-
         let window = hidden_window(WS_OVERLAPPEDWINDOW, 0);
         let owner = hidden_window(WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST);
         assert!(is_topmost(owner) && !is_topmost(window), "gate: the bands");
@@ -1015,22 +1060,92 @@ mod tests {
         destroy(&[window, owner]);
     }
 
-    /// **A window read above its owner is left where it is; a walk that read nothing places it**:
-    /// the setter's decision, from [`is_above`]'s reading.
+    /// A walk that fails, as one does when a window it stands on is destroyed under it
+    /// (`ERROR_INVALID_WINDOW_HANDLE`).
+    fn walk_failed(_: HWND, _: HWND) -> io::Result<bool> {
+        Err(io::Error::from_raw_os_error(1400))
+    }
+
+    /// A walk that misses the owner, as one does when a window it stands on is moved below it.
+    fn walk_missed(_: HWND, _: HWND) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// A walk that reads the window above its owner, as one does when a window it stands on is
+    /// moved right above the owner.
+    fn walk_read_above(_: HWND, _: HWND) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    /// **The setter's decision: across the bands the bands decide, and within one band the
+    /// walk**: a topmost window over an owner that is not is left, and a window that is not
+    /// topmost under a topmost owner is placed, whatever a walk would read, and no walk is made;
+    /// within one band, a window read above its owner is left, and one read below it, or not read
+    /// at all, is placed.
     #[test]
-    fn a_window_is_placed_unless_it_was_read_above_its_owner() {
-        assert!(!restacks(Ok(true)), "read above its owner: left where it is");
-        assert!(restacks(Ok(false)), "read below its owner: placed");
-        let destroyed = io::Error::from_raw_os_error(1400);
-        assert!(restacks(Err(destroyed)), "a walk that failed read nothing: placed");
+    fn across_the_bands_the_bands_decide_and_within_one_the_walk() {
+        let walked = std::cell::Cell::new(0);
+        let walk = |reading: fn(HWND, HWND) -> io::Result<bool>| {
+            let walked = &walked;
+            move || {
+                walked.set(walked.get() + 1);
+                reading(ptr::null_mut(), ptr::null_mut())
+            }
+        };
+        for reading in [walk_failed, walk_missed, walk_read_above] {
+            assert!(!restacks(true, false, walk(reading)), "a topmost window over its owner: left");
+            assert!(
+                restacks(false, true, walk(reading)),
+                "a window under its topmost owner: placed"
+            );
+        }
+        assert_eq!(walked.get(), 0, "across the bands, no walk");
+        for band in [false, true] {
+            assert!(!restacks(band, band, walk(walk_read_above)), "read above its owner: left");
+            assert!(restacks(band, band, walk(walk_missed)), "read below its owner: placed");
+            assert!(
+                restacks(band, band, walk(walk_failed)),
+                "a walk that failed read nothing: placed"
+            );
+        }
+        assert_eq!(walked.get(), 6, "within one band, one walk each");
+    }
+
+    /// **Across the bands, on real windows, whatever the walk reads**: a topmost window given an
+    /// owner that is not keeps its band and its place, with a walk that failed or missed the
+    /// owner, where placing it after the owner would have ended its topmost status; a window that
+    /// is not topmost given a topmost owner is placed right above it, and made topmost, with a
+    /// walk that read it above.
+    #[test]
+    fn across_the_bands_a_window_keeps_its_band_whatever_the_walk_reads() {
+        for reading in [walk_failed, walk_missed] {
+            let window = hidden_window(WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST);
+            let owner = hidden_window(WS_OVERLAPPEDWINDOW, 0);
+            let next = unsafe { GetWindow(window, GW_HWNDNEXT) };
+            unsafe { super::set_owner(window, Some(owner), reading) }.unwrap();
+            assert_eq!(owner_of(window).unwrap(), owner, "owned");
+            assert!(is_topmost(window) && !is_topmost(owner), "the bands kept");
+            assert_eq!(unsafe { GetWindow(window, GW_HWNDNEXT) }, next, "and not moved");
+            destroy(&[window, owner]);
+        }
+        let window = hidden_window(WS_OVERLAPPEDWINDOW, 0);
+        let owner = hidden_window(WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST);
+        unsafe { super::set_owner(window, Some(owner), walk_read_above) }.unwrap();
+        assert!(is_topmost(window) && is_topmost(owner), "made topmost, and the owner still so");
+        assert_eq!(unsafe { GetWindow(owner, GW_HWNDPREV) }, window, "right above its owner");
+        destroy(&[window, owner]);
     }
 
     /// Whether [`refusing_wndproc`] refuses z-order changes.
     static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// The windows whose z-order change [`refusing_wndproc`] refused, by handle, in order.
+    static REFUSED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
     /// The window procedure of [`a_restack_the_windows_refuse_is_theirs`]'s windows: while
     /// [`REFUSING`] is set, every z-order change is refused (`SWP_NOZORDER` set in
-    /// `WM_WINDOWPOSCHANGING`), and the call that asked for it still succeeds.
+    /// `WM_WINDOWPOSCHANGING`), and the call that asked for it still succeeds. A refused change
+    /// is recorded in [`REFUSED`].
     unsafe extern "system" fn refusing_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1043,16 +1158,19 @@ mod tests {
 
         if msg == WM_WINDOWPOSCHANGING && REFUSING.load(std::sync::atomic::Ordering::SeqCst) {
             let position = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+            if position.flags & SWP_NOZORDER == 0 {
+                REFUSED.lock().unwrap().push(hwnd as usize);
+            }
             position.flags |= SWP_NOZORDER;
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// **A restack the windows' own procedures refuse is theirs**: every call succeeds, so the
-    /// setter does, with the owner written; the window is left below its owner, where its
-    /// procedure kept it. The setter's result is its calls' results, not a reading of the order
-    /// after them.
+    /// **A restack the windows' own procedures refuse is theirs**: each window's procedure refuses
+    /// the move the setter asks of it, every call succeeds, so the setter does, with the owner
+    /// written; the window is left below its owner, where its procedure kept it. The setter's
+    /// result is its calls' results, not a reading of the order after them.
     #[test]
     fn a_restack_the_windows_refuse_is_theirs() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
@@ -1090,9 +1208,15 @@ mod tests {
         place_below(window, owner);
         assert!(is_above(owner, window).unwrap(), "gate: the window below its owner");
 
+        REFUSED.lock().unwrap().clear();
         REFUSING.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = unsafe { set_owner(window, Some(owner)) };
         REFUSING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let refused = REFUSED.lock().unwrap().clone();
+        assert!(
+            refused.contains(&(window as usize)) && refused.contains(&(owner as usize)),
+            "each window's procedure refused a move: {refused:x?}"
+        );
         assert!(result.is_ok(), "the calls succeeded: {result:?}");
         assert_eq!(owner_of(window).unwrap(), owner, "the owner written");
         assert!(is_above(owner, window).unwrap(), "the window left below its owner");

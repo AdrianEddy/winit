@@ -296,7 +296,18 @@ impl WindowState {
         window: HWND,
         owner: Option<HWND>,
     ) -> Result<(), RequestError> {
-        let set = unsafe { util::set_owner(window, owner) };
+        Self::set_owner_with(this, window, owner, util::is_above)
+    }
+
+    /// [`WindowState::set_owner`], with `read`, the setter's reading of whether a window is above
+    /// its owner within one band ([`util::set_owner`]): [`util::is_above`], or one a test sets.
+    pub(crate) fn set_owner_with(
+        this: &Mutex<Self>,
+        window: HWND,
+        owner: Option<HWND>,
+        read: fn(HWND, HWND) -> io::Result<bool>,
+    ) -> Result<(), RequestError> {
+        let set = unsafe { util::set_owner(window, owner, read) };
         let owned = match util::owner_of(window) {
             Ok(owner) => !owner.is_null(),
             Err(error) => {
@@ -1072,6 +1083,50 @@ mod tests {
 
         unsafe { DestroyWindow(owner) };
         unsafe { DestroyWindow(window) };
+    }
+
+    /// **A window always on top keeps its level when given an owner that is not, whatever the
+    /// setter's walk reads**: on a real (hidden, never shown) window, with the walk failing (a
+    /// window destroyed under it) or missing the owner, its flags still hold `ALWAYS_ON_TOP` and
+    /// its extended style `WS_EX_TOPMOST`: across the bands the bands decide, and the window is
+    /// not placed after its owner, which would end its topmost status.
+    #[test]
+    fn a_window_always_on_top_given_an_owner_that_is_not_keeps_its_level() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GW_OWNER, GetWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        fn walk_failed(_: HWND, _: HWND) -> io::Result<bool> {
+            Err(io::Error::from_raw_os_error(1400))
+        }
+        fn walk_missed(_: HWND, _: HWND) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        for reading in [walk_failed, walk_missed] {
+            let flags = unowned_flags() | WindowFlags::ALWAYS_ON_TOP;
+            let (style, ex_style) = flags.to_window_styles();
+            let window = util::hidden_window(style, ex_style);
+            let owner = util::hidden_window(WS_OVERLAPPEDWINDOW, 0);
+            let state = Mutex::new(WindowState::new(
+                &WindowAttributes::default(),
+                &WindowAttributesWindows::default(),
+                1.0,
+                Theme::Light,
+                None,
+            ));
+            state.lock().unwrap().set_window_flags_in_place(|f| *f = flags);
+            assert!(util::topmost(window).unwrap(), "gate: made topmost");
+
+            WindowState::set_owner_with(&state, window, Some(owner), reading).unwrap();
+            assert_eq!(unsafe { GetWindow(window, GW_OWNER) }, owner, "owned");
+            let level = state.lock().unwrap().window_flags.contains(WindowFlags::ALWAYS_ON_TOP);
+            assert!(level, "its flags: always on top");
+            assert!(util::topmost(window).unwrap(), "its band: topmost");
+
+            unsafe { DestroyWindow(owner) };
+            unsafe { DestroyWindow(window) };
+        }
     }
 
     /// **Giving a window an owner, or taking it away, writes only its taskbar style**: on a real

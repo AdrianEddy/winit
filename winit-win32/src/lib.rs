@@ -266,16 +266,21 @@ pub trait WindowExtWindows {
     /// `WS_POPUP` window instead). May be called from any thread.
     ///
     /// From MSDN:
-    /// - An owned window is always above its owner in the z-order. A window below its new owner is
-    ///   placed right above it, not activated, and a window given a topmost owner is made topmost.
-    ///   Whether the window is below its owner is read from the z-order, which other processes can
-    ///   change while it is read; the window's place is not read back after it is placed.
-    /// - The system automatically destroys an owned window when its owner is destroyed: leave the
-    ///   window without an owner before its owner is destroyed if it is to outlive it.
+    /// - An owned window is always above its owner in the z-order.
+    /// - The system automatically destroys an owned window when its owner is destroyed.
     /// - An owned window is hidden when its owner is minimized.
     /// - Only an overlapped or pop-up window can be an owner window; a child window cannot be an
-    ///   owner window. A child window named as the owner gives its top-level window, as at
-    ///   creation.
+    ///   owner window.
+    ///
+    /// So leave the window without an owner before its owner is destroyed if it is to outlive it,
+    /// and a child window named as the owner gives its top-level window, as at creation.
+    ///
+    /// A window below its new owner is placed right above it, not activated: a window given a
+    /// topmost owner is made topmost, and a topmost window given an owner that is not stays where
+    /// it is. Within one band, whether the window is below its owner is read from the z-order,
+    /// which other processes can change while it is read, and the window's place is not read back
+    /// after it is placed: `Ok` is the calls' success, and a window read above its owner while it
+    /// was below it, or whose window procedure refuses the move, is left below its owner.
     ///
     /// The owner must be a window of the event loop's thread: creating a cross-thread owner/owned
     /// relationship attaches the two threads' input queues, and placing the window above an owner
@@ -298,7 +303,8 @@ pub trait WindowExtWindows {
     /// is not a window fails with [`RequestError::Os`] and changes nothing.
     ///
     /// Called on the event loop's thread, the owner is set before the call returns, and a failure
-    /// to write the owner, its taskbar style or the window's place is the call's
+    /// to read the two windows' bands, or to write the owner, its taskbar style or the window's
+    /// place, is the call's
     /// [`RequestError::Os`], naming what failed. Called from another thread, it is set on the event
     /// loop's thread after the call returns, and such a failure is logged.
     ///
