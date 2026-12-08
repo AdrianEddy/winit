@@ -1,14 +1,15 @@
-# The Win32 backend's `xthread_` unit tests bound each call's time, to show that no call waits on a
-# paused thread. They run in an invocation of their own, after the rest of the suite, one at a time
-# and with nothing else running: in parallel with the whole suite, load alone stretched a call that
-# does not wait past the bound, and a test group limits only its own members.
+# The Win32 backend's `xthread_` unit tests, the level path's and the owner setter's, bound each
+# call's time, to show that no call waits on a paused thread. They run in an invocation of their
+# own, after the rest of the suite, one at a time and with nothing else running: in parallel with
+# the whole suite, load alone stretched a call that does not wait past the bound, and a test group
+# limits only its own members.
 #
 #     cargo nextest run -p winit-win32
 #     cargo nextest run -p winit-win32 --profile timed
 
 [profile.default]
-default-filter = 'not (package(winit-win32) & test(/^bands::tests::xthread_/))'
+default-filter = 'not (package(winit-win32) & test(/^bands::(reseat::)?tests::xthread_/))'
 
 [profile.timed]
-default-filter = 'package(winit-win32) & test(/^bands::tests::xthread_/)'
+default-filter = 'package(winit-win32) & test(/^bands::(reseat::)?tests::xthread_/)'
 test-threads = 1
