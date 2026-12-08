@@ -329,6 +329,12 @@ impl EventLoop {
             self.dispatch_peeked_messages();
         }
 
+        // The last handler before the caller's own wait, `about_to_wait`, may ask the exit too: the
+        // loop then ends in this call, not at the next one, which the caller could wait for.
+        if self.runner.exit_code().is_none() {
+            self.runner.prepare_wait();
+        }
+
         if let Some(code) = self.runner.exit_code() {
             self.runner.loop_destroyed();
             self.runner.data_transfer().flush_clipboard_blocking();
@@ -338,7 +344,6 @@ impl EventLoop {
             self.runner.reset_runner();
             PumpStatus::Exit(code)
         } else {
-            self.runner.prepare_wait();
             PumpStatus::Continue
         }
     }
@@ -348,6 +353,11 @@ impl EventLoop {
     ///
     /// Parameter timeout is optional. This method would wait for the smaller timeout
     /// between the argument and a timeout from control flow.
+    ///
+    /// Doesn't wait once the exit is requested, also from the handlers `prepare_wait` calls
+    /// (`about_to_wait`; on the first iteration also `new_events`, `can_create_surfaces` and the
+    /// events buffered meanwhile): the callers read the exit code only after this returns, so with
+    /// no message queued the wait would last until the thread's next message.
     fn wait_for_messages(&mut self, timeout: Option<Duration>) {
         // We aim to be consistent with the MacOS backend which has a RunLoop
         // observer that will dispatch AboutToWait when about to wait for
@@ -359,11 +369,13 @@ impl EventLoop {
         // `MsgWaitForMultipleObjectsEx`.
         //
         self.runner.prepare_wait();
-        wait_for_messages_impl(
-            &mut self.high_resolution_timer,
-            self.runner.control_flow(),
-            timeout,
-        );
+        if self.runner.exit_code().is_none() {
+            wait_for_messages_impl(
+                &mut self.high_resolution_timer,
+                self.runner.control_flow(),
+                timeout,
+            );
+        }
         // Before we potentially exit, make sure to consistently emit an event for the wake up
         self.runner.wakeup();
     }
@@ -3182,6 +3194,9 @@ fn pen_flags_to_button(flags: u32) -> TabletToolButton {
 fn inverted_wheel_delta(value: i16) -> f32 {
     -(value as f32) / WHEEL_DELTA as f32
 }
+
+#[cfg(test)]
+mod exit_tests;
 
 #[cfg(test)]
 mod tests {
