@@ -31,28 +31,28 @@ use crate::monitor;
 use crate::test_support::{self as ts, Fixture, ForeignThread};
 use crate::window::Window;
 
-const NONE: HWND = ptr::null_mut();
+pub(super) const NONE: HWND = ptr::null_mut();
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
 /// A hidden winit window of the test's thread, owned by `owner` if it is not null, with `level`.
-fn window(fx: &Fixture<'_>, owner: HWND, level: WindowLevel) -> Window {
+pub(super) fn window(fx: &Fixture<'_>, owner: HWND, level: WindowLevel) -> Window {
     fx.window(ts::attributes(owner).with_window_level(level))
 }
 
-fn id(hwnd: HWND) -> isize {
+pub(super) fn id(hwnd: HWND) -> isize {
     hwnd as isize
 }
 
 /// Whether `call` is a `SetWindowPos` placing `x` after (below) `after`.
-fn places(call: &Call, x: isize, after: isize) -> bool {
+pub(super) fn places(call: &Call, x: isize, after: isize) -> bool {
     matches!(*call, Call::SetWindowPos { hwnd, after: a, .. } if hwnd == x && a == after)
 }
 
 /// The `SetWindowPos` calls recorded: window, insert-after, flags.
-fn positions(records: &[Record]) -> Vec<(isize, isize, u32)> {
+pub(super) fn positions(records: &[Record]) -> Vec<(isize, isize, u32)> {
     records
         .iter()
         .filter_map(|record| match record.call {
@@ -65,7 +65,7 @@ fn positions(records: &[Record]) -> Vec<(isize, isize, u32)> {
 }
 
 /// The `SetWindowPos` calls that can change the order (no `SWP_NOZORDER`): the level path's.
-fn order_calls(records: &[Record]) -> Vec<(isize, isize, u32)> {
+pub(super) fn order_calls(records: &[Record]) -> Vec<(isize, isize, u32)> {
     positions(records).into_iter().filter(|&(_, _, flags)| flags & SWP_NOZORDER == 0).collect()
 }
 
@@ -73,7 +73,7 @@ fn shows(records: &[Record]) -> usize {
     records.iter().filter(|record| matches!(record.call, Call::ShowWindow { .. })).count()
 }
 
-fn outcomes(records: &[Record]) -> Vec<Outcome> {
+pub(super) fn outcomes(records: &[Record]) -> Vec<Outcome> {
     records
         .iter()
         .filter_map(|record| match &record.call {
@@ -84,7 +84,7 @@ fn outcomes(records: &[Record]) -> Vec<Outcome> {
 }
 
 /// The outcome of the one level call recorded since the last [`trace::take`].
-fn outcome() -> Outcome {
+pub(super) fn outcome() -> Outcome {
     let outcomes = outcomes(&trace::take());
     assert_eq!(outcomes.len(), 1, "one level call: {outcomes:?}");
     outcomes.into_iter().next().unwrap()
@@ -92,12 +92,12 @@ fn outcome() -> Outcome {
 
 /// Removes the window's owner, as `SetWindowLongPtrW(GWLP_HWNDPARENT)` does: "Sets a new owner
 /// for a top-level window". The write moves nothing in the order.
-fn unown(hwnd: HWND) {
+pub(super) fn unown(hwnd: HWND) {
     unsafe { util::set_window_long(hwnd, GWLP_HWNDPARENT, 0) };
 }
 
 /// An unrelated window, shown and active: `XA` of the fixtures.
-fn active_window() -> HWND {
+pub(super) fn active_window() -> HWND {
     let xa = ts::raw_window(NONE, 0);
     unsafe {
         ShowWindow(xa, SW_SHOW);
@@ -107,7 +107,7 @@ fn active_window() -> HWND {
     xa
 }
 
-fn assert_bands(windows: &[(&str, HWND, bool)]) {
+pub(super) fn assert_bands(windows: &[(&str, HWND, bool)]) {
     for &(name, hwnd, topmost) in windows {
         assert_eq!(ts::topmost(hwnd), topmost, "{name} topmost");
     }
@@ -137,19 +137,19 @@ fn rect(hwnd: HWND) -> (i32, i32, i32, i32) {
 }
 
 /// The thread's table of owed edges and repair classifications.
-fn table(fx: &Fixture<'_>) -> std::rc::Rc<BandTable> {
+pub(super) fn table(fx: &Fixture<'_>) -> std::rc::Rc<BandTable> {
     fx.event_loop.0.bands.clone()
 }
 
 /// Owes the placement of `x` above `owner`, as a declined or failed call does.
-fn owe(fx: &Fixture<'_>, x: HWND, owner: HWND) {
+pub(super) fn owe(fx: &Fixture<'_>, x: HWND, owner: HWND) {
     let runner = &fx.event_loop.0;
     let watch = |h: HWND| (h, !runner.is_registered(WindowId::from_raw(h as usize)));
     runner.bands.owe(watch(x), watch(owner), false);
 }
 
 /// The owed edges of `x`: its placement above the owner each one recorded.
-fn owed_of(fx: &Fixture<'_>, x: HWND) -> Vec<(isize, isize)> {
+pub(super) fn owed_of(fx: &Fixture<'_>, x: HWND) -> Vec<(isize, isize)> {
     table(fx).edges().into_iter().filter(|&(entry, _)| entry == id(x)).collect()
 }
 
@@ -918,7 +918,7 @@ fn level_an_equal_fullscreen_from_the_loop_thread_applies_a_declined_promotion()
 // The bottom level at run time
 // ---------------------------------------------------------------------------------------------
 
-fn this_thread() -> u32 {
+pub(super) fn this_thread() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
@@ -4125,14 +4125,15 @@ pub(super) fn destroyed_with_its_owner(fx: &Fixture<'_>) -> Window {
 }
 
 /// Whether `call` acts on `hwnd`: a position call that names it, as the window positioned or as
-/// the one it goes after, a show command, an invalidation, or a call of a flag change
-/// ([`Call::Native`]).
+/// the one it goes after or as the owner it is given, a show command, a style write, an
+/// invalidation, or a call of a flag change ([`Call::Native`]).
 pub(super) fn acts_on(call: &Call, hwnd: HWND) -> bool {
     let h = id(hwnd);
     match *call {
         Call::SetWindowPos { hwnd, after, .. } => hwnd == h || after == h,
+        Call::SetOwner { hwnd, owner } => hwnd == h || owner == h,
         Call::ShowWindow { hwnd, .. } | Call::Native { hwnd, .. } => hwnd == h,
-        Call::Invalidate(hwnd) => hwnd == h,
+        Call::SetExStyle { hwnd, .. } | Call::Invalidate(hwnd) => hwnd == h,
         _ => false,
     }
 }
@@ -4935,7 +4936,7 @@ fn level_an_owed_bottom_level_is_applied_at_any_flag_change() {
 
 /// The windows `root` owns on the calling thread's desktop, directly or through others, with
 /// `root`: the only windows the level path may position.
-fn family_of(root: HWND) -> Vec<isize> {
+pub(super) fn family_of(root: HWND) -> Vec<isize> {
     let order = ts::z_order();
     let mut family = vec![root];
     let mut i = 0;
@@ -5106,7 +5107,7 @@ fn level_trace_a_child_window_makes_today_s_single_call() {
 
 /// Asserts that a call returned under the bound within which nothing waits on another thread.
 #[track_caller]
-fn assert_no_wait(what: &str, call: impl FnOnce()) {
+pub(super) fn assert_no_wait(what: &str, call: impl FnOnce()) {
     let took = ts::timed(call);
     assert!(took < ts::NO_WAIT, "{what} took {took:?}");
 }

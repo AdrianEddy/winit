@@ -17,10 +17,11 @@
 //! - [`place`] puts a window directly above another window of its band.
 //!
 //! The calls name only the window, the windows of its thread it owns (directly or through them) and
-//! its owner, which is only read. They never read the z-order, never activate, show or hide a
-//! window, and never position a window of another thread: a promotion or placement that could
-//! leave such a window below its owner, or ordinary under a topmost owner, is declined and kept
-//! owed (the foreign rule, [`plan`]).
+//! its owner, which a level call only reads and an owner change ([`reseat`]) places the window
+//! above. They never read the z-order, never activate, show or hide a window, and never position a
+//! window of another thread: a promotion or placement that could leave such a window below its
+//! owner, or ordinary under a topmost owner, is declined and kept owed (the foreign rule,
+//! [`plan`]).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,7 +35,8 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_USERDATA, GetWindow, GetWindowThreadProcessId,
+    EnumWindows, GET_ANCESTOR_FLAGS, GW_OWNER, GWL_EXSTYLE, GWL_USERDATA, GWLP_HWNDPARENT,
+    GetAncestor, GetDesktopWindow, GetWindow, GetWindowThreadProcessId,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
     ShowWindow, WM_NCDESTROY, WS_EX_TOPMOST,
@@ -45,6 +47,8 @@ use winit_core::window::WindowId;
 use crate::event_loop::{self, EventLoopRunner, WindowData};
 use crate::util;
 use crate::window_state::{WindowFlags, WindowState};
+
+pub(crate) mod reseat;
 
 /// The flags of every band and placement call: the window keeps its position and size, is not
 /// activated, and moves alone, without its owner and owned windows.
@@ -537,6 +541,14 @@ pub(crate) struct BandTable {
 /// An owed edge: a window, and the owner it had when its placement above that owner became owed.
 type Edge = (isize, isize);
 
+/// The entries a call reads, copied before its first USER32 call ([`BandTable::snapshot`]).
+struct Snapshot {
+    edges: Vec<Edge>,
+    marked: Vec<Edge>,
+    /// Each classified window, and its own level.
+    classified: Vec<(isize, bool)>,
+}
+
 /// A claim on a classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Claim {
@@ -637,13 +649,17 @@ impl BandTable {
         self.entries.borrow().edges.contains(&(x as isize, owner as isize))
     }
 
-    /// A copy of the entries a call reads: the owed edges and the classifications. A call copies
-    /// them before any USER32 call, so an entry dropped during the call, at a window's
-    /// destruction, is simply not found afterwards.
-    fn snapshot(&self) -> (Vec<Edge>, Vec<(isize, bool)>) {
+    /// A copy of the entries a call reads: the owed edges, those of them that are marked, and the
+    /// classifications. A call copies them before any USER32 call, so an entry dropped during the
+    /// call, at a window's destruction, is simply not found afterwards.
+    fn snapshot(&self) -> Snapshot {
         let entries = self.entries.borrow();
         let classified = entries.classified.iter().map(|entry| (entry.window, entry.own_top));
-        (entries.edges.clone(), classified.collect())
+        Snapshot {
+            edges: entries.edges.clone(),
+            marked: entries.marked.clone(),
+            classified: classified.collect(),
+        }
     }
 
     /// The owed edges, for the tests.
@@ -1054,13 +1070,41 @@ pub(crate) enum Failure {
     /// destruction, before any write.
     Subclass(isize),
     /// A window of the family was destroyed during the call: it and the windows below it in the
-    /// family were left out of the call's remaining writes.
+    /// family were left out of the call's remaining writes. Or the owner an owner change names was
+    /// destroyed during the call: no later write named it.
     Destroyed(isize),
+    /// The owner given is not a window.
+    NotAWindow(isize),
+    /// The window's handle no longer names the window: it was destroyed, and the handle names
+    /// another window now, or none.
+    NotThisWindow(isize),
+    /// The thread of the owner given could not be read.
+    NoThread(isize),
+    /// The owner change's detach did not take: the window still has its owner.
+    Detach(isize),
+    /// The owner change's attach did not take: the window, and the owner it was given.
+    Attach(isize, isize),
+    /// Writing the window's taskbar style (`WS_EX_APPWINDOW`) failed.
+    Style(isize),
+    /// After the call, the window's taskbar style does not follow its owner: a window procedure
+    /// kept the old one.
+    Taskbar(isize),
 }
+
+impl std::error::Error for Failure {}
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Failure::NotAWindow(hwnd) => write!(f, "{hwnd:x} is not a window"),
+            Failure::NotThisWindow(hwnd) => write!(f, "{hwnd:x} no longer names this window"),
+            Failure::NoThread(hwnd) => write!(f, "the thread of {hwnd:x} could not be read"),
+            Failure::Detach(hwnd) => write!(f, "removing the owner of {hwnd:x} failed"),
+            Failure::Attach(x, owner) => write!(f, "making {owner:x} the owner of {x:x} failed"),
+            Failure::Style(hwnd) => write!(f, "writing the taskbar style of {hwnd:x} failed"),
+            Failure::Taskbar(hwnd) => {
+                write!(f, "the taskbar style of {hwnd:x} does not follow its owner")
+            },
             Failure::Read(hwnd) => write!(f, "reading the band of {hwnd:x} failed"),
             Failure::Membership(hwnd) => {
                 write!(f, "listing the top-level windows failed: the family of {hwnd:x} is unknown")
@@ -1076,7 +1120,7 @@ impl fmt::Display for Failure {
     }
 }
 
-/// What a level call did.
+/// What a level call, or an owner change, did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// Nothing was off: only reads.
@@ -1085,11 +1129,21 @@ pub(crate) enum Outcome {
     Applied,
     /// The family is at its effective targets; the declined placements are owed.
     Blocked(Declined),
-    /// The call does not demote the window, and work in its family is declined: nothing was
-    /// written.
+    /// Work in the family is declined, and the call is refused whole: nothing was written. A
+    /// level call that does not demote the window, and an owner change to an owner.
     DeclinedWhole(Declined),
     /// A step failed.
     Failed(Failure),
+}
+
+/// What a call asks of the window's owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// A level call: the window's owner is only read, and never named in a write.
+    Level,
+    /// An owner change ([`reseat`]): the window's owner becomes `R`, the top-level window
+    /// of the owner given, or none (null).
+    Owner(HWND),
 }
 
 /// A window of the family.
@@ -1294,13 +1348,14 @@ impl Family {
     /// alive at the call's end, W included, above the owner it has then. A window procedure can
     /// have re-owned a member or broken any knit during the call; the edge read at the end is the
     /// one owed, not the pair the call planned. A destroyed member owes nothing, nor does the
-    /// default IME window Windows handed over during the call ([`Family::handed_over`]). A level
-    /// call changes no owner, so it marks nothing; an existing mark stays.
-    fn owe_current_edges(&self, runner: &EventLoopRunner, activated: bool) {
+    /// default IME window Windows handed over during the call ([`Family::handed_over`]). Only W's
+    /// own edge can be marked (`w_marked`), by an owner change that left it unfinished; every other
+    /// edge is owed unmarked, and an existing mark stays.
+    fn owe_current_edges(&self, runner: &EventLoopRunner, activated: bool, w_marked: bool) {
         let handed_over = self.handed_over(activated);
         for (i, &x) in self.members.iter().enumerate() {
             if !self.lost(&runner.bands, i) && handed_over != Some(i) {
-                owe_current_edge(runner, x, self.not_winit[i]);
+                owe_current_edge(runner, x, self.not_winit[i], i == 0 && w_marked);
             }
         }
     }
@@ -1319,9 +1374,19 @@ struct Pending {
     family: Family,
     /// Each member's own level, as the call took it.
     own_top: Vec<bool>,
+    /// Each member's band, as the call read it before any write.
+    band: Vec<bool>,
     effective: Vec<bool>,
+    /// W's owner after the call: the owner it has, in a level call; the owner an owner change
+    /// names, or none.
     owner: HWND,
+    /// The lifetime of the owner an owner change names, by which its destruction during the call
+    /// is told; none in a level call, which only reads the owner.
+    owner_lifetime: Lifetime,
+    /// That owner's band, as the call read it before any write.
     owner_top: Option<bool>,
+    /// An owner change's progress.
+    seat: Seat,
     eligible: bool,
     /// The call is not a no-op: it set the repair state, which its read-back clears.
     active: bool,
@@ -1341,6 +1406,51 @@ struct Pending {
     declined: Declined,
 }
 
+/// An owner change's progress through its writes, which its end reads: whether it finished its
+/// own owner change, and so whether a failure leaves W's own edge marked ([`reseat`]). A level
+/// call changes no owner and leaves it at its default.
+#[derive(Debug)]
+struct Seat {
+    /// W's owner as the call found it.
+    found: HWND,
+    /// The call changes W's owner.
+    change: bool,
+    /// The call entered with W's edge above the owner it names owed and marked: an owner change a
+    /// failed call left unfinished.
+    marked: bool,
+    /// The detach took: `GW_OWNER` read back none.
+    detached: bool,
+    /// The call's only owner, band or placement write was a failed detach: nothing moved.
+    detach_failed: bool,
+    /// The bands included a band call on W.
+    banded: bool,
+    /// W's placement above the owner the call names was needed.
+    place_needed: bool,
+    /// W's placement completed, both its calls.
+    placed: bool,
+    /// W's owner read right after its placement completed.
+    owner_after_place: HWND,
+    /// The attach took: `GW_OWNER` read back the owner the call names.
+    attached: bool,
+}
+
+impl Default for Seat {
+    fn default() -> Seat {
+        Seat {
+            found: ptr::null_mut(),
+            change: false,
+            marked: false,
+            detached: false,
+            detach_failed: false,
+            banded: false,
+            place_needed: false,
+            placed: false,
+            owner_after_place: ptr::null_mut(),
+            attached: false,
+        }
+    }
+}
+
 /// The level call's steps at the level's place in the flag change: the family and its reads, the
 /// decline set, the repair state, the bands and the knit. It writes no owner and never places `w`;
 /// `w`'s owner is only read. Runs on the event loop's thread, with no window state locked. A
@@ -1356,8 +1466,8 @@ pub(crate) fn begin_level(
     trace::mark("reconcile");
     let (runner, state) = registered(w, lifetime)?;
     runner.bands.begin_call();
-    let stage =
-        steps(w, &runner, &state, top).unwrap_or_else(|f| Stage::Ended(Outcome::Failed(f)));
+    let stage = steps(w, &runner, &state, Ask::Level, top)
+        .unwrap_or_else(|f| Stage::Ended(Outcome::Failed(f)));
     #[cfg(test)]
     trace::mark("reconcile end");
     Some(LevelCall { w, state, runner, stage, activated: false })
@@ -1415,10 +1525,17 @@ pub(crate) fn finish_level(call: LevelCall) {
     trace::outcome(outcome);
 }
 
+/// A call's steps up to its writes: the family and its reads, the decline set, the no-op gate and
+/// the repair state, then the writes. A level call (`Ask::Level`) writes no owner and never places
+/// `w`, whose owner it only reads. An owner change (`Ask::Owner`) also detaches `w` from its owner
+/// before the bands, places `w` above the owner it names after them, and attaches it after the
+/// knit. A failed write ends the call's writes. The call reads the top-level windows at its place;
+/// `top`, the request's read ahead ([`read_ahead`]), stands in for them only when that pass fails.
 fn steps(
     w: HWND,
     runner: &EventLoopRunner,
     state: &Arc<Mutex<WindowState>>,
+    ask: Ask,
     top: Option<TopLevel>,
 ) -> Result<Stage, Failure> {
     let table = &runner.bands;
@@ -1427,8 +1544,10 @@ fn steps(
         let state = state.lock().unwrap();
         (state.window_flags, state.owner_repair, state.bottom_owed, state.lifetime)
     };
-    let (owed_edges, classified) = table.snapshot();
-    let owed = |x: HWND, owner: HWND| owed_edges.contains(&(x as isize, owner as isize));
+    let snapshot = table.snapshot();
+    let owed = |x: HWND, owner: HWND| snapshot.edges.contains(&(x as isize, owner as isize));
+    let marked = |x: HWND, owner: HWND| snapshot.marked.contains(&(x as isize, owner as isize));
+    let classified = &snapshot.classified;
     let classified_own_top = |x: HWND| classified.iter().find(|e| e.0 == x as isize).map(|e| e.1);
 
     // The family, from one pass over the top-level windows, with `w`'s owner only read: the pass
@@ -1440,7 +1559,16 @@ fn steps(
         state.lock().unwrap().owner_repair = true;
         return Err(Failure::Membership(w as isize));
     };
-    let owner = sys::owner(w);
+    let found = sys::owner(w);
+    // The owner `w` has after the call, and whether the call changes it.
+    let (owner, change) = match ask {
+        Ask::Level => (found, false),
+        Ask::Owner(r) => (r, found != r),
+    };
+    // `w`'s own edge above the owner the call names, owed and marked: an owner change a failed call
+    // left unfinished, which only a call naming that owner finishes, by its placement of `w`. Out
+    // of a level call's reach, and of an unmarked edge's.
+    let w_marked = ask == Ask::Owner(owner) && !owner.is_null() && !change && marked(w, owner);
     let thread = unsafe { GetCurrentThreadId() };
     let mut members = family(w, &top, thread);
     let n = members.len();
@@ -1460,9 +1588,10 @@ fn steps(
             .map(|member| member.foreign.iter().filter_map(|&h| foreign_band(h)).collect())
             .collect(),
         owner_top: if owner.is_null() { None } else { Some(read_band(owner)?) },
-        // W's own edge is out of a level call's reach.
-        owed: (0..n).map(|i| i > 0 && owed(members[i].hwnd, owner_of(i))).collect(),
-        owner_change: false,
+        owed: (0..n)
+            .map(|i| if i == 0 { w_marked } else { owed(members[i].hwnd, owner_of(i)) })
+            .collect(),
+        owner_change: change,
     };
     for member in &members {
         model.band.push(read_band(member.hwnd)?);
@@ -1494,20 +1623,33 @@ fn steps(
         promotions: plan.declined_promotions.iter().map(|&i| members[i].hwnd as isize).collect(),
         placements: plan.declined_places.iter().map(|&i| members[i].hwnd as isize).collect(),
     };
-    // Only a demotion of `w` runs over declined work. Any other request, one that promotes `w` or
-    // leaves its band as it is, is declined whole: it writes nothing, owes nothing and drops
-    // nothing.
-    let demotes_w = model.band[0] && !plan.target[0];
-    if !demotes_w && plan.declines() {
+    // A call refused whole writes nothing, owes nothing and drops nothing. A level call runs over
+    // declined work only when it demotes `w`: one that promotes `w`, or leaves its band as it is,
+    // is refused. An owner change to an owner is refused; one to none removes the owner and skips
+    // the declined work.
+    let refused = match ask {
+        Ask::Level => !(model.band[0] && !plan.target[0]) && plan.declines(),
+        Ask::Owner(r) => !r.is_null() && plan.declines(),
+    };
+    if refused {
         return Ok(Stage::Ended(Outcome::DeclinedWhole(declined)));
     }
 
     // The owed edges of this family: an entry whose window has another owner now is dropped; one
-    // whose window is in another band than its owner is dropped if the call ends clean.
+    // whose window is in another band than its owner is dropped if the call ends clean. `w`'s own
+    // is in reach only of a call naming its owner.
     let effective = &plan.effective;
     let mut across = Vec::new();
     table.retain_edges(|x, recorded| match members.iter().position(|m| m.hwnd == x) {
-        Some(0) => recorded == owner,
+        Some(0) => {
+            if recorded == found
+                && ask == Ask::Owner(recorded)
+                && model.owner_top != Some(effective[0])
+            {
+                across.push((x, recorded));
+            }
+            recorded == found
+        },
         Some(i) => {
             if recorded == owner_of(i) && effective[i] != effective[members[i].owner] {
                 across.push((x, recorded));
@@ -1517,11 +1659,13 @@ fn steps(
         None => true,
     });
 
+    // The bottom level is a level call's alone: an owner change never sends `HWND_BOTTOM`.
+    let level = ask == Ask::Level;
     let top_masked = flags.mask().contains(WindowFlags::ALWAYS_ON_TOP);
-    let alone = family_test(w, &top);
+    let alone = level && family_test(w, &top);
     let eligible = !top_masked && alone;
     let bottom_recorded = (flags.mask() & WindowFlags::LEVEL) == WindowFlags::ALWAYS_ON_BOTTOM;
-    if (bottom_owed || bottom_recorded) && !top_masked && !alone {
+    if level && (bottom_owed || bottom_recorded) && !top_masked && !alone {
         warn!("window level of {:x}: always on bottom is not applied in a family", w as isize);
     }
     let mut family = Family {
@@ -1536,21 +1680,41 @@ fn steps(
     };
     let banded: Vec<usize> = (0..n).filter(|&i| effective[i] != model.band[i]).collect();
 
-    // A no-op writes nothing. Any other call installs the subclasses its entries could need, then
-    // sets the repair state, stores its classifications and owes its declined placements, before
-    // its first write.
-    let active =
-        !banded.is_empty() || repair || !plan.places.is_empty() || (bottom_owed && eligible);
+    // The no-op gate. A no-op writes nothing; an owner change's no-op still makes its taskbar step,
+    // which writes when the window's taskbar style is off its owner. Any call that writes installs
+    // the subclasses its entries could need (an owner change's `R` among them, which is tracked to
+    // the call's end), and stores its classifications, before its first write; one that is not a
+    // no-op also sets the repair state and owes its declined placements.
+    let active = change
+        || !banded.is_empty()
+        || repair
+        || !plan.places.is_empty()
+        || plan.place_w
+        || (bottom_owed && eligible);
+    let style_write = !level && !active && reseat::taskbar_off(w, flags, !found.is_null());
     let mut stored_now = Vec::new();
-    if active {
-        table.install(&family.not_winit(table)).map_err(|hwnd| Failure::Subclass(hwnd as isize))?;
+    if active || style_write {
+        let mut watched = family.not_winit(table);
+        if !level && !owner.is_null() && !runner.is_registered(WindowId::from_raw(owner as usize))
+        {
+            watched.push(owner);
+        }
+        table.install(&watched).map_err(|hwnd| Failure::Subclass(hwnd as isize))?;
         family.track(runner);
-        state.lock().unwrap().owner_repair = true;
+        if active {
+            state.lock().unwrap().owner_repair = true;
+        }
         stored_now = family.classify(table, &model.own_top);
-        for &i in plan.declined_places.iter().filter(|&&i| i > 0) {
-            family.owe(table, i);
+        if active {
+            for &i in plan.declined_places.iter().filter(|&&i| i > 0) {
+                family.owe(table, i);
+            }
         }
     }
+    // The owner an owner change names, tracked by its lifetime from here: a winit window's, or the
+    // one a window winit did not create got with its subclass.
+    let owner_lifetime = if level { Lifetime::default() } else { lifetime_of(runner, owner) };
+    let owner_lost = || table.destroyed(owner, owner_lifetime);
     // The classifications the call uses, held from here to its end.
     let mut used: Vec<HWND> = stored.iter().map(|&i| family.members[i]).collect();
     used.extend(stored_now);
@@ -1561,21 +1725,44 @@ fn steps(
         .filter(|&&i| family.not_winit[i])
         .map(|&i| family.members[i])
         .collect();
-    // The bands, parents first, then the knit: each window placed above its owner, parents first. A
-    // member out of the call gets no more writes, and a window procedure can destroy the window, its
-    // owner or a window above them during a placement's first call, after which no write names
-    // them. A failed write ends the writes; the call then fails at its read-back, with the repair
-    // state set and its current edges owed.
+
+    // The writes. A member out of the call gets no more writes, and no write names an owner
+    // destroyed during it. A failed write ends the writes; the call then fails at its read-back,
+    // with the repair state set and its current edges owed.
+    let mut seat = Seat { found, change, marked: w_marked, ..Seat::default() };
+    seat.place_needed = plan.place_w;
     let mut failed = None;
-    for &i in &banded {
+    // The detach: an owner change first takes `w` from its owner, so that no band call's
+    // propagation can reach it. Judged by reading `GW_OWNER` back.
+    if change && !found.is_null() {
+        sys::set_owner(w, ptr::null_mut());
+        if sys::owner(w).is_null() {
+            seat.detached = true;
+        } else {
+            seat.detach_failed = true;
+            failed = Some(Failure::Detach(w as isize));
+        }
+    }
+    // The bands, parents first.
+    for &i in banded.iter().filter(|_| failed.is_none()) {
         if family.gone(table, i) {
             continue;
         }
+        seat.banded |= i == 0;
         if !band(family.members[i], effective[i]) {
             failed = Some(Failure::Band(family.members[i] as isize));
             break;
         }
     }
+    // W's placement: `w` directly above the owner the call names, on an owner change or to finish
+    // one.
+    if failed.is_none() && plan.place_w && !family.gone(table, 0) && !owner_lost() {
+        let lost = || family.lost(table, 0) || owner_lost();
+        failed = reseat::place_w(w, owner, lost, table, &mut seat);
+    }
+    // The knit: each window placed above its owner, parents first. A window procedure can destroy
+    // the window, its owner or a window above them during the placement's first call, and then no
+    // write names them.
     for &i in plan.places.iter().filter(|_| failed.is_none()) {
         if family.gone(table, i) {
             continue;
@@ -1590,13 +1777,30 @@ fn steps(
             },
         }
     }
+    // The attach, judged by reading `GW_OWNER` back.
+    if failed.is_none()
+        && change
+        && !owner.is_null()
+        && !family.gone(table, 0)
+        && !owner_lost()
+    {
+        sys::set_owner(w, owner);
+        if sys::owner(w) == owner {
+            seat.attached = true;
+        } else {
+            failed = Some(Failure::Attach(w as isize, owner as isize));
+        }
+    }
 
     Ok(Stage::Pending(Box::new(Pending {
         family,
         own_top: model.own_top,
+        band: model.band,
         effective: plan.effective,
         owner,
+        owner_lifetime,
         owner_top: model.owner_top,
+        seat,
         eligible,
         active,
         used,
@@ -1615,7 +1819,7 @@ fn finish(w: HWND, state: &Mutex<WindowState>, runner: &EventLoopRunner, p: Pend
     // by a window procedure, can have ended clean and cleared it.
     if let Some(failure) = p.failed {
         state.lock().unwrap().owner_repair = true;
-        p.family.owe_current_edges(runner, p.activated);
+        p.family.owe_current_edges(runner, p.activated, false);
         table.settle_claims(p.family.w(), &p.used, &p.declined_windows, false);
         return Outcome::Failed(failure);
     }
@@ -1629,7 +1833,7 @@ fn finish(w: HWND, state: &Mutex<WindowState>, runner: &EventLoopRunner, p: Pend
     // with the repair state set and the current edges owed.
     if let Some(destroyed) = p.family.destroyed(table) {
         state.lock().unwrap().owner_repair = true;
-        p.family.owe_current_edges(runner, p.activated);
+        p.family.owe_current_edges(runner, p.activated, false);
         table.settle_claims(p.family.w(), &p.used, &p.declined_windows, false);
         return Outcome::Failed(Failure::Destroyed(destroyed as isize));
     }
@@ -1654,11 +1858,11 @@ fn finish(w: HWND, state: &Mutex<WindowState>, runner: &EventLoopRunner, p: Pend
     // during the call: every member's owner and band. A mismatch sets the repair state, stores the
     // classifications and owes the current edges; a match clears it. A failed bottom call does not
     // keep it: the bottom level stays owed.
-    if let Err(failure) = read_back(w, &p, table) {
+    if let Err(failure) = read_back(w, &p, table, p.owner, &p.effective) {
         state.lock().unwrap().owner_repair = true;
         let mut used = p.used;
         used.extend(p.family.classify(table, &p.own_top));
-        p.family.owe_current_edges(runner, p.activated);
+        p.family.owe_current_edges(runner, p.activated, false);
         table.settle_claims(p.family.w(), &used, &p.declined_windows, false);
         return Outcome::Failed(failure);
     }
@@ -1673,8 +1877,17 @@ fn finish(w: HWND, state: &Mutex<WindowState>, runner: &EventLoopRunner, p: Pend
     }
 }
 
-fn read_back(w: HWND, p: &Pending, table: &BandTable) -> Result<(), Failure> {
-    if sys::owner(w) != p.owner {
+/// The read-back: `w`'s owner against `owner`, every other member's owner against the one the call
+/// worked out for it, every member's band against `targets` (the default IME window
+/// Windows handed over aside), and the band of the owner the call names against the one it read.
+fn read_back(
+    w: HWND,
+    p: &Pending,
+    table: &BandTable,
+    owner: HWND,
+    targets: &[bool],
+) -> Result<(), Failure> {
+    if sys::owner(w) != owner {
         return Err(Failure::Owner(w as isize));
     }
     // The default IME window Windows handed over during the call: its owner is not compared, and
@@ -1685,7 +1898,7 @@ fn read_back(w: HWND, p: &Pending, table: &BandTable) -> Result<(), Failure> {
     let under = |i: usize| handed_over.is_some_and(|k| i != k && p.family.under(i, k));
     let target = |i: usize| match handed_over {
         Some(k) if i == k => p.family.handed_over_band(k, &p.own_top, &p.effective),
-        _ => p.effective[i],
+        _ => targets[i],
     };
     // Every other member's owner against the one the call worked out: a window procedure can have
     // re-owned it during the call.
@@ -1711,13 +1924,13 @@ fn read_back(w: HWND, p: &Pending, table: &BandTable) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Owes `x`'s placement above the owner it has now, unmarked, where that owner's destruction can
-/// be tracked. No entry is made when `x` has no owner, or its owner is of another thread: no call
-/// of this design places a window above such an owner, and it cannot be subclassed, so none is
-/// tried. An owner winit did not create gets the subclass first; if it cannot, no entry is stored,
-/// and that is logged. The owner is the window that has the handle now: a window that reuses the
-/// handle of a window destroyed during the call has a lifetime of its own.
-fn owe_current_edge(runner: &EventLoopRunner, x: HWND, x_not_winit: bool) {
+/// Owes `x`'s placement above the owner it has now, `marked` or not, where that owner's destruction
+/// can be tracked. No entry is made when `x` has no owner, or its owner is of another thread: no
+/// call of this design places a window above such an owner, and it cannot be subclassed, so none
+/// is tried. An owner winit did not create gets the subclass first; if it cannot, no entry is
+/// stored, and that is logged. The owner is the window that has the handle now: a window that
+/// reuses the handle of a window destroyed during the call has a lifetime of its own.
+fn owe_current_edge(runner: &EventLoopRunner, x: HWND, x_not_winit: bool, marked: bool) {
     let owner = sys::owner(x);
     let thread = unsafe { GetCurrentThreadId() };
     if owner.is_null()
@@ -1727,7 +1940,7 @@ fn owe_current_edge(runner: &EventLoopRunner, x: HWND, x_not_winit: bool) {
         return;
     }
     let not_winit = !runner.is_registered(WindowId::from_raw(owner as usize));
-    if !runner.bands.owe((x, x_not_winit), (owner, not_winit), false) {
+    if !runner.bands.owe((x, x_not_winit), (owner, not_winit), marked) {
         let (x, owner) = (x as isize, owner as isize);
         warn!("window level: the placement of {x:x} above {owner:x} is not kept");
     }
@@ -1869,6 +2082,46 @@ pub(crate) mod sys {
         unsafe { GetWindow(hwnd, GW_OWNER) }
     }
 
+    /// Writes `hwnd`'s owner, `SetWindowLongPtrW(GWLP_HWNDPARENT)`: "Sets a new owner for a
+    /// top-level window". Its return and last error are not read: the write is judged by reading
+    /// `GW_OWNER` back, since a write that took effect can leave an earlier error in place.
+    pub(crate) fn set_owner(hwnd: HWND, owner: HWND) {
+        #[cfg(test)]
+        {
+            trace::mark_window("owner write", hwnd);
+            if call(Call::SetOwner { hwnd: hwnd as isize, owner: owner as isize }) {
+                return;
+            }
+        }
+        unsafe { util::set_window_long(hwnd, GWLP_HWNDPARENT, owner as isize) };
+    }
+
+    /// Writes `hwnd`'s extended style. Whether it succeeded: the previous style can be 0.
+    pub(crate) fn set_ex_style(hwnd: HWND, style: u32) -> bool {
+        #[cfg(test)]
+        if call(Call::SetExStyle { hwnd: hwnd as isize, style }) {
+            return false;
+        }
+        unsafe {
+            SetLastError(0);
+            let previous = util::set_window_long(hwnd, GWL_EXSTYLE, style as isize);
+            previous != 0 || GetLastError() == 0
+        }
+    }
+
+    /// `GetAncestor`: the root window (`GA_ROOT`) or the parent (`GA_PARENT`).
+    pub(crate) fn ancestor(hwnd: HWND, flags: GET_ANCESTOR_FLAGS) -> HWND {
+        #[cfg(test)]
+        if call(Call::Ancestor { hwnd: hwnd as isize, flags }) {
+            return ptr::null_mut();
+        }
+        unsafe { GetAncestor(hwnd, flags) }
+    }
+
+    pub(crate) fn desktop_window() -> HWND {
+        unsafe { GetDesktopWindow() }
+    }
+
     /// The window's thread, 0 if the read failed.
     pub(crate) fn thread(hwnd: HWND) -> u32 {
         #[cfg(test)]
@@ -1939,7 +2192,7 @@ pub(crate) mod trace {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GET_WINDOW_CMD, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
+        GET_ANCESTOR_FLAGS, GET_WINDOW_CMD, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
     };
 
     use super::Outcome;
@@ -1965,6 +2218,20 @@ pub(crate) mod trace {
         EnumWindows,
         DefaultImeWindow(isize),
         SetWindowSubclass(isize),
+        /// `SetWindowLongPtrW(GWLP_HWNDPARENT)`: an owner write.
+        SetOwner {
+            hwnd: isize,
+            owner: isize,
+        },
+        /// `SetWindowLongPtrW(GWL_EXSTYLE)`: the taskbar step's style write.
+        SetExStyle {
+            hwnd: isize,
+            style: u32,
+        },
+        Ancestor {
+            hwnd: isize,
+            flags: GET_ANCESTOR_FLAGS,
+        },
         /// `ChangeDisplaySettingsExW`, never made in the unit tests: to a mode, or back.
         ChangeDisplaySettings {
             reset: bool,
