@@ -54,7 +54,7 @@ use windows_sys::core::PCWSTR;
 use windows_sys::w;
 use winit_common::positioner::place_window;
 use winit_core::cursor::Cursor;
-use winit_core::error::{CreateWindowError, InvalidInput, RequestError};
+use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
 use winit_core::icon::{Icon, RgbaIcon};
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
 use winit_core::window::{
@@ -234,6 +234,19 @@ impl Window {
     pub fn set_skip_taskbar(&self, skip: bool) {
         self.window_state_lock().skip_taskbar = skip;
         unsafe { set_skip_taskbar(self.hwnd(), skip) };
+    }
+
+    /// Makes `owner`'s top-level window the window's owner, or leaves it without one, in place.
+    /// On the event loop's thread only: the call reads and writes the windows of that thread, and
+    /// runs inline with an exact result.
+    pub fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError> {
+        if !self.thread_executor.in_event_loop_thread() {
+            return Err(RequestError::NotSupported(NotSupportedError::new(
+                "`set_owner_window` runs on the event loop's thread only",
+            )));
+        }
+        let lifetime = self.window_state_lock().lifetime;
+        crate::bands::reseat::set_owner(self.hwnd(), lifetime, owner)
     }
 
     /// A level request that changes no flag: the level reconciler alone, on the event loop thread,
