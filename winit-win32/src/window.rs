@@ -36,19 +36,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, EnableMenuItem,
-    FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOT,
-    GW_OWNER, GWLP_HINSTANCE, GetAncestor, GetCursorPos, GetForegroundWindow, GetParent, GetPropW,
-    GetSystemMenu, GetSystemMetrics, GetWindow, GetWindowPlacement, GetWindowTextLengthW,
-    GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE, MF_BYCOMMAND,
-    MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
-    SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetPropW,
-    SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SETICON,
-    WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_SIZEBOX,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DestroyWindow,
+    EnableMenuItem, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
+    FlashWindowEx, GA_ROOT, GW_OWNER, GWL_USERDATA, GWLP_HINSTANCE, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetParent, GetPropW, GetSystemMenu, GetSystemMetrics, GetWindow,
+    GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible,
+    LoadCursorW, MENU_ITEM_STATE, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
+    SetPropW, SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_NCLBUTTONDOWN, WM_SETICON, WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_SIZEBOX,
 };
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
@@ -568,6 +568,8 @@ impl Drop for Window {
         self.thread_executor
             .execute_in_thread(move || set_modal_owner_disabled(&window_state, false));
 
+        #[cfg(test)]
+        crate::bands::trace::call(crate::bands::trace::Call::PostDestroy(self.hwnd() as isize));
         unsafe {
             // The window must be destroyed from the same thread that created it, so we send a
             // custom message to be handled by our callback to do the actual work.
@@ -1666,6 +1668,7 @@ impl InitData<'_> {
             userdata_removed: Cell::new(false),
             recurse_depth: Cell::new(0),
             last_tablet_down_button_state: Cell::new(0),
+            rolled_back: Cell::new(false),
         }
     }
 
@@ -1740,9 +1743,9 @@ impl InitData<'_> {
     }
 
     /// The rest of the window's configuration, from its first show on, once: for a top-level
-    /// window after `CreateWindowExW` has returned and its creation-time level is applied, which a
-    /// show inside `WM_CREATE` would precede; for a `CHILD` window inside `WM_CREATE`
-    /// (`on_create`), as before.
+    /// window after `CreateWindowExW` has returned and its owner, place and creation-time level are
+    /// applied, which a show inside `WM_CREATE` would precede; for a `CHILD` window inside
+    /// `WM_CREATE` (`on_create`), as before.
     fn on_created(&self, win: &Window) {
         let attributes = &self.attributes;
         #[cfg(test)]
@@ -1836,17 +1839,10 @@ unsafe fn init(
     window_flags.set(WindowFlags::CLOSABLE, true);
     window_flags.set(WindowFlags::CLIP_CHILDREN, win_attributes.clip_children);
 
-    let mut fallback_parent = || match win_attributes.owner {
-        Some(parent) => {
-            window_flags.set(WindowFlags::POPUP, true);
-            Some(parent)
-        },
-        None => {
-            window_flags.set(WindowFlags::ON_TASKBAR, true);
-            None
-        },
-    };
-
+    // The owner, when `parent_window` is not set: the window is created owned by its top-level
+    // window R (`hWndParent`), and keeps the style its other attributes give it, with no
+    // `WS_EX_APPWINDOW`.
+    let mut owner_root = None;
     let parent = match attributes.parent_window() {
         Some(rwh_06::RawWindowHandle::Win32(handle)) => {
             if !is_popup && !is_dialog {
@@ -1870,7 +1866,19 @@ unsafe fn init(
             if is_dialog {
                 return Err(InvalidInput::new("Dialog without a parent is not supported!").into());
             }
-            fallback_parent()
+            match win_attributes.owner {
+                Some(owner) => {
+                    let root = crate::bands::reseat::creation_root(owner);
+                    let root = root.map_err(InvalidInput::new)?;
+                    window_flags.set_owned(true);
+                    owner_root = Some(root);
+                    Some(root)
+                },
+                None => {
+                    window_flags.set_owned(false);
+                    None
+                },
+            }
         },
     };
 
@@ -1921,6 +1929,9 @@ unsafe fn init(
     let mut initdata =
         InitData { runner, attributes, win_attributes, window_flags, modal_owner, window: None };
 
+    // The events the window sends before it is returned are provisional: kept in their places in
+    // the runner's queue if the creation succeeds, removed if it is rolled back.
+    let events_from = runner.queued_events();
     let handle = unsafe {
         CreateWindowExW(
             ex_style,
@@ -1954,6 +1965,17 @@ unsafe fn init(
     // that we *must* have populated the `InitData.window` field.
     let win = initdata.window.take().unwrap();
 
+    // The owner, with the window still hidden: its edge and band confirmed, and the window placed
+    // above a hidden owner of the event loop's thread; an owner of another thread is never
+    // placed. If they cannot be, the creation is rolled back. A `CHILD` window has no owner.
+    if let Some(root) = owner_root {
+        let own_top = window_flags.contains(WindowFlags::ALWAYS_ON_TOP);
+        if let Err(failure) = crate::bands::reseat::seat_at_creation(win.hwnd(), root, own_top) {
+            unsafe { roll_back(win, runner, events_from) };
+            return Err(os_error!(failure).into());
+        }
+    }
+
     // A top-level window: its creation-time level, then the first show and the rest of the
     // configuration, which the show must not precede. A `CHILD` window had them inside
     // `WM_CREATE`, and its creation-time level gets no call.
@@ -1981,6 +2003,34 @@ unsafe fn init(
     }
 
     Ok(win)
+}
+
+/// Rolls back the creation of `win`, which its owner's checks aborted before `create_window`
+/// returned it. Its `WindowData` is marked, so that its destruction sends no
+/// `WindowEvent::Destroyed` for a `WindowId` the application never got. It is destroyed here, on
+/// the event loop's thread, where its `WM_NCDESTROY` unregisters it. The events it sent since its
+/// creation began (`events_from`, the runner's queue length then) are removed, so that no window
+/// gets them: a later window with the same handle gets the same id. And the `Window` is consumed
+/// without its `Drop`, which would post `DESTROY_MSG_ID` to a handle Windows may have given to
+/// another window ("because window handles are recycled the handle could even point to a different
+/// window").
+unsafe fn roll_back(win: Window, runner: &EventLoopRunner, events_from: usize) {
+    let hwnd = win.hwnd();
+    let data = unsafe { util::get_window_long(hwnd, GWL_USERDATA) };
+    let data = data as *const event_loop::WindowData;
+    if !data.is_null() {
+        unsafe { (*data).rolled_back.set(true) };
+    }
+    #[cfg(test)]
+    crate::bands::trace::call(crate::bands::trace::Call::DestroyWindow(hwnd as isize));
+    unsafe { DestroyWindow(hwnd) };
+    runner.remove_window_events(win.id(), events_from);
+    let win = mem::ManuallyDrop::new(win);
+    // SAFETY: each field that owns something is read once, and the `Window` is never dropped.
+    unsafe {
+        drop(ptr::read(&win.window_state));
+        drop(ptr::read(&win.thread_executor));
+    }
 }
 
 /// The surface size a new window gets in `InitData::on_created`: the requested size (800x600 by
@@ -2101,7 +2151,18 @@ unsafe fn taskbar_mark_fullscreen(handle: HWND, fullscreen: bool) {
     })
 }
 
+/// Removes the window's taskbar button (`skip`), or adds it. An owned window gets no `AddTab`: "Any
+/// type of window can be added to the taskbar", while "The Shell creates a button on the taskbar
+/// whenever an application creates a window that isn't owned". Its three callers share this: the
+/// window's creation, the public `set_skip_taskbar`, and the `TaskbarCreated` message, which comes
+/// when the Shell restarts or the primary display's DPI changes.
 pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
+    let add = !skip && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+    if !skip && !add {
+        return;
+    }
+    #[cfg(test)]
+    crate::bands::trace::call(crate::bands::trace::Call::TaskbarTab { hwnd: hwnd as isize, add });
     com_initialized();
     TASKBAR_LIST.with(|task_bar_list_ptr| {
         let mut task_bar_list = task_bar_list_ptr.get();

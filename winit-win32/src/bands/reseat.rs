@@ -28,8 +28,8 @@ use winit_core::error::{NotSupportedError, RequestError};
 #[cfg(test)]
 use super::trace;
 use super::{
-    Ask, BandTable, EventLoopRunner, Failure, Identity, Outcome, Pending, Placed, Seat, Stage,
-    place, read_back, registered, steps, sys,
+    Ask, BandTable, EventLoopRunner, Failure, Identity, Outcome, Pending, Placed, Seat, Stage, band,
+    place, read_back, read_band, registered, steps, sys,
 };
 use crate::window_state::{WindowFlags, WindowState};
 
@@ -135,6 +135,46 @@ fn root_owner(w: HWND, owner: HWND) -> Result<HWND, RequestError> {
         }
     }
     Err(cycle())
+}
+
+/// The top-level window R of the owner a window is created with, or why it cannot own one: an owner
+/// that is not a window, a message-only window and the desktop window. An owner of another thread
+/// is allowed at creation; the two threads' input queues are then attached.
+pub(crate) fn creation_root(owner: HWND) -> Result<HWND, &'static str> {
+    if !sys::is_window(owner) {
+        return Err("the owner window is not a window");
+    }
+    let root = sys::ancestor(owner, GA_ROOT);
+    if root.is_null() || sys::ancestor(root, GA_PARENT) != sys::desktop_window() {
+        return Err("a message-only window, or the desktop window, cannot own a window");
+    }
+    Ok(root)
+}
+
+/// A window `w` just created owned by `r`, still hidden. Its owner must read `r`, and its band the
+/// one its own level (`own_top`) or `r` gives it; a band off it is put right and read again. Then,
+/// when `r` is of the loop's thread, in `w`'s band and hidden, `w` is placed directly above it.
+/// Windows places a new window by the creating thread's own windows, not by its owner: above a
+/// shown owner of the thread, which is one of them, and placing it there too would put it below
+/// older windows; possibly below a hidden one. An owner of another thread is never placed, which
+/// would position a window of another thread: `w` can stand below it, shown or hidden, until it is
+/// activated. A failed read or call is the creation's failure.
+pub(crate) fn seat_at_creation(w: HWND, r: HWND, own_top: bool) -> Result<(), Failure> {
+    #[cfg(test)]
+    trace::mark_window("creation seat", w);
+    if sys::owner(w) != r {
+        return Err(Failure::Attach(w as isize, r as isize));
+    }
+    let r_top = read_band(r)?;
+    let target = own_top || r_top;
+    if read_band(w)? != target && !band(w, target) {
+        return Err(Failure::Band(w as isize));
+    }
+    let ours = sys::thread(r) == unsafe { GetCurrentThreadId() };
+    if r_top == target && ours && !sys::is_visible(r) && place(w, r, || true) != Placed::Done {
+        return Err(Failure::Place(w as isize, r as isize));
+    }
+    Ok(())
 }
 
 /// The taskbar bit, `WS_EX_APPWINDOW`, that `flags` ask for: an owned window has none.

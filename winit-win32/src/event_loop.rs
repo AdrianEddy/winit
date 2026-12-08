@@ -123,6 +123,9 @@ pub(crate) struct WindowData {
     pub userdata_removed: Cell<bool>,
     pub last_tablet_down_button_state: Cell<u32>,
     pub recurse_depth: Cell<u32>,
+    /// The window's creation was rolled back before `create_window` returned it: its destruction
+    /// sends no `WindowEvent::Destroyed` for a `WindowId` the application never got.
+    pub rolled_back: Cell<bool>,
 }
 
 thread_local! {
@@ -1556,7 +1559,9 @@ unsafe fn public_window_callback_inner(
             use winit_core::event::WindowEvent::Destroyed;
             unsafe { RevokeDragDrop(window) };
             crate::window::forget_modal_owner(&userdata.window_state);
-            userdata.send_window_event(window, Destroyed);
+            if !userdata.rolled_back.get() {
+                userdata.send_window_event(window, Destroyed);
+            }
             result = ProcResult::Value(0);
         },
 
@@ -2811,6 +2816,7 @@ unsafe fn public_window_callback_inner(
                 report_window_state(userdata, window, live_size_type(window));
                 result = ProcResult::Value(0);
             } else if msg == TASKBAR_CREATED.get() {
+                // An owned window gets no `AddTab` ([`set_skip_taskbar`]).
                 let skip_taskbar = userdata.window_state_lock().skip_taskbar;
                 unsafe { set_skip_taskbar(window, skip_taskbar) };
                 result = ProcResult::DefWindowProc(wparam);
