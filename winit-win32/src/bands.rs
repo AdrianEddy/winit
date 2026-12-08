@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GET_ANCESTOR_FLAGS, GW_OWNER, GWL_EXSTYLE, GWL_USERDATA, GWLP_HWNDPARENT,
-    GetAncestor, GetDesktopWindow, GetWindow, GetWindowThreadProcessId,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
+    GetAncestor, GetDesktopWindow, GetWindow, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
     ShowWindow, WM_NCDESTROY, WS_EX_TOPMOST,
 };
@@ -2138,6 +2138,16 @@ pub(crate) mod sys {
         unsafe { IsWindow(hwnd) != 0 }
     }
 
+    /// `IsWindowVisible`: "If the specified window, its parent window, its parent's parent window,
+    /// and so forth, have the WS_VISIBLE style, the return value is nonzero".
+    pub(crate) fn is_visible(hwnd: HWND) -> bool {
+        #[cfg(test)]
+        if call(Call::IsVisible(hwnd as isize)) {
+            return false;
+        }
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
     /// The top-level windows, or `None` if `EnumWindows` failed. The callback never stops the
     /// enumeration, so a zero return is only a failure.
     pub(crate) fn top_level_windows() -> Option<Vec<HWND>> {
@@ -2214,6 +2224,7 @@ pub(crate) mod trace {
         },
         ReadThread(isize),
         IsWindow(isize),
+        IsVisible(isize),
         EnumWindows,
         DefaultImeWindow(isize),
         SetWindowSubclass(isize),
@@ -2231,6 +2242,15 @@ pub(crate) mod trace {
             hwnd: isize,
             flags: GET_ANCESTOR_FLAGS,
         },
+        /// `ITaskbarList::AddTab` (`add`) or `DeleteTab`, as `set_skip_taskbar` decides it.
+        TaskbarTab {
+            hwnd: isize,
+            add: bool,
+        },
+        /// `DestroyWindow` of a window whose creation was rolled back.
+        DestroyWindow(isize),
+        /// The `DESTROY_MSG_ID` a `Window`'s drop posts.
+        PostDestroy(isize),
         /// `ChangeDisplaySettingsExW`, never made in the unit tests: to a mode, or back.
         ChangeDisplaySettings {
             reset: bool,
