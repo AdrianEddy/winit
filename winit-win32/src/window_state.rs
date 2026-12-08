@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE,
     WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
+use winit_core::error::NotSupportedError;
 use winit_core::icon::Icon;
 use winit_core::keyboard::ModifiersState;
 use winit_core::monitor::Fullscreen;
@@ -105,9 +106,10 @@ pub(crate) struct WindowState {
     /// The dialog's last seen outer position, used to compute the delta to move `modal_owner` by.
     pub last_outer_position: Option<(i32, i32)>,
 
-    /// The repair state: set by a level call that began writing, until a call's writes all succeed
-    /// and its read-back matches. Its classification of the windows of the family that winit did
-    /// not create is kept in the runner's [`bands::BandTable`], under each classified window.
+    /// The repair state: set by a level call or an owner change that began writing, until a call's
+    /// owner, band and placement writes all succeed and its read-back matches. Its classification
+    /// of the windows of the family that winit did not create is kept in the runner's
+    /// [`bands::BandTable`], under each classified window.
     pub owner_repair: bool,
     /// Whether the window's always-on-bottom level is owed: set when its masked level becomes
     /// always on bottom, and whenever the window, recorded always on bottom, is moved in the
@@ -396,6 +398,29 @@ impl MouseProperties {
 }
 
 impl WindowFlags {
+    /// Makes these the flags of an owned window, or of a window without an owner. An owned window
+    /// has no `WS_EX_APPWINDOW`, which "Forces a top-level window onto the taskbar when the window
+    /// is visible"; one without an owner has it (`ON_TASKBAR`).
+    pub fn set_owned(&mut self, owned: bool) {
+        self.set(WindowFlags::ON_TASKBAR, !owned);
+    }
+
+    /// Whether a window with these flags can be given another owner, or why not. A child window
+    /// has a parent, and "A window can have either a parent or an owner, or neither, but never both
+    /// simultaneously". An anchored window is placed relative to its parent, which Windows keeps as
+    /// its owner, so its owner stays the one it was created with.
+    pub fn owner_settable(self) -> Result<(), NotSupportedError> {
+        if self.contains(WindowFlags::CHILD) {
+            Err(NotSupportedError::new("a child window has a parent, not an owner"))
+        } else if self.contains(WindowFlags::ANCHORED) {
+            Err(NotSupportedError::new(
+                "an anchored window is placed relative to the owner it was created with",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// The flags as applied: exclusive fullscreen puts the window always on top.
     pub(crate) fn mask(mut self) -> WindowFlags {
         if self.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN) {
