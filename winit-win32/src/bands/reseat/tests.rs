@@ -4064,7 +4064,8 @@ fn fuzz_topmost_from_birth() {
 
 /// **P-fuzz's fixed fixtures**, under the same oracle: the level case W^<O | X1 O (W, always on
 /// top, owned by O, with an unrelated X1 directly above O; `Normal` on W); a same-owner band repair
-/// with an unrelated window between; and a minimized owner, restored after the owner change.
+/// with an unrelated window between; a minimized owner, restored after the owner change; and the
+/// owned-under-hidden-owner creation, then the owner and the window shown without activation.
 #[test]
 fn fuzz_fixed_fixtures() {
     ts::run(|fx| {
@@ -4115,5 +4116,18 @@ fn fuzz_fixed_fixtures() {
         ts::pump();
         let found = [fuzzed.broken_edges(), fuzzed.bands_off(&[0, 1])].concat();
         assert!(found.is_empty(), "restored: {:?}", found);
+        drop(fuzzed);
+        ts::pump();
+
+        // The owned-under-hidden-owner creation: W created owned by a hidden O, once a window of
+        // the thread has been active, then O and W shown without activation, O first.
+        let o = quiet(fx, NONE, WindowLevel::Normal);
+        let w = quiet(fx, o.hwnd(), WindowLevel::Normal);
+        let fuzzed = Fuzzed { windows: vec![o, w], own_top: vec![false, false] };
+        let found = [fuzzed.broken_edges(), fuzzed.bands_off(&[0, 1])].concat();
+        assert!(found.is_empty(), "created under a hidden owner: {:?}", found);
+        fuzzed.windows.iter().for_each(|w| w.set_visible(true));
+        let found = [fuzzed.broken_edges(), fuzzed.bands_off(&[0, 1])].concat();
+        assert!(found.is_empty(), "shown: {:?}", found);
     });
 }
