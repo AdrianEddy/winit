@@ -7,7 +7,7 @@
 //! winit allows one event loop per process, so each test runs in a process of its own
 //! (cargo-nextest).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
@@ -18,13 +18,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{mem, ptr};
 
-use windows_sys::Win32::Foundation::{GENERIC_ALL, HWND};
+use windows_sys::Win32::Foundation::{GENERIC_ALL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetLastInputInfo, LASTINPUTINFO,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
-    GetTopWindow, GetWindow, IsWindow, IsWindowVisible, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE,
-    ShowWindow, TranslateMessage, WM_PAINT, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW,
+    GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetTopWindow, GetWindow, HCBT_ACTIVATE, IsWindow,
+    IsWindowVisible, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, WH_CBT, WM_PAINT, WS_EX_TOPMOST, WS_POPUP,
 };
 use winit_core::application::ApplicationHandler;
 use winit_core::event::WindowEvent;
@@ -61,7 +66,66 @@ impl Desktop {
     pub(crate) fn enter(self) {
         let entered = unsafe { SetThreadDesktop(self.0 as _) };
         assert_ne!(entered, 0, "SetThreadDesktop: {}", std::io::Error::last_os_error());
+        // The thread's activations from here on, for the gates that rest on where Windows puts a
+        // new window ([`activation_state`]). A thread hook, after the thread has entered.
+        let thread = unsafe { GetCurrentThreadId() };
+        let hook = unsafe {
+            SetWindowsHookExW(WH_CBT, Some(record_activation), ptr::null_mut(), thread)
+        };
+        assert!(!hook.is_null(), "SetWindowsHookExW: {}", std::io::Error::last_os_error());
+        FOREGROUND_AT_ENTRY.set(Some(can_set_foreground()));
     }
+}
+
+/// Whether the process can set the foreground window: `AllowSetForegroundWindow` for the process
+/// itself, which "fails if the calling process cannot set the foreground window". While a thread
+/// has never had an active window, this decides where Windows puts its new window: at the top of
+/// its band while the process can, directly above the thread's highest visible window while it
+/// cannot, as once a window of the thread is active. The session's activity changes it.
+pub(crate) fn can_set_foreground() -> bool {
+    unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) != 0 }
+}
+
+thread_local! {
+    /// The windows of the calling thread Windows was about to activate (`HCBT_ACTIVATE`), in
+    /// order, since the thread entered its desktop.
+    static ACTIVATIONS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// Whether the process could set the foreground window when the thread entered its desktop.
+    static FOREGROUND_AT_ENTRY: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The thread's `WH_CBT` hook: records each activation of a window of the thread.
+unsafe extern "system" fn record_activation(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HCBT_ACTIVATE as i32 {
+        ACTIVATIONS.with_borrow_mut(|activations| activations.push(wparam as isize));
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// The thread's activation state, for a gate that rests on where Windows puts a new window: the
+/// thread's active window, every activation of a window of the thread since it entered its
+/// desktop, whether the process could set the foreground window then and can now
+/// ([`can_set_foreground`]), and how long ago the session's last input came. `names` labels the
+/// windows.
+pub(crate) fn activation_state(names: &[(&str, HWND)]) -> String {
+    let label = |hwnd: isize| match names.iter().find(|&&(_, h)| h as isize == hwnd) {
+        Some((name, _)) => (*name).to_owned(),
+        None if hwnd == 0 => "none".to_owned(),
+        None => format!("{hwnd:x}"),
+    };
+    let active = label(unsafe { GetActiveWindow() } as isize);
+    let activated: Vec<String> =
+        ACTIVATIONS.with_borrow(|all| all.iter().map(|&hwnd| label(hwnd)).collect());
+    let (at_entry, now) = (FOREGROUND_AT_ENTRY.get(), can_set_foreground());
+    let mut input = LASTINPUTINFO { cbSize: mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let idle = match unsafe { GetLastInputInfo(&mut input) } {
+        0 => "unknown".to_owned(),
+        _ => format!("{} ms", unsafe { GetTickCount() }.wrapping_sub(input.dwTime)),
+    };
+    format!(
+        "active {active}, activated before {activated:?}, can set the foreground at entry \
+         {at_entry:?} and now {now}, last input {idle} ago"
+    )
 }
 
 /// What a fixture runs with: the event loop, inside its first handler, and the desktop.

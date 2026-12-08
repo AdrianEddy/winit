@@ -35,6 +35,7 @@ use ::dpi::PhysicalSize;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
+use winit_core::error::RequestError;
 use winit_core::event::DeviceId;
 use winit_core::icon::{BadIcon, Icon};
 use winit_core::window::{PlatformWindowAttributes, Window as CoreWindow};
@@ -263,6 +264,76 @@ pub trait WindowExtWindows {
     /// Whether to show or hide the window icon in the taskbar.
     fn set_skip_taskbar(&self, skip: bool);
 
+    /// Makes `owner` the window's owner, or leaves it without one (`None`), in place. Event loop
+    /// thread only.
+    ///
+    /// "An owned window is always above its owner in the z-order. The system automatically
+    /// destroys an owned window when its owner is destroyed. An owned window is hidden when its
+    /// owner is minimized." A child window named as the owner stands for its top-level window,
+    /// `R` below. The window's *family* is the window and the windows of its thread it owns,
+    /// directly or through windows of its thread.
+    ///
+    /// On `Ok`:
+    /// - the window's owner is `R`, or none;
+    /// - the window and every window of its family are topmost exactly when their own level is
+    ///   always on top or their owner is topmost (a window of another thread the family owns aside,
+    ///   below); `R`'s band is unchanged;
+    /// - when the owner changed and the window and `R` share a band, the window is directly above
+    ///   `R`, and each other window of the family is above its owner when they share a band. A
+    ///   window higher than `R` moves down to directly above it, with the windows it owns, under
+    ///   any unrelated windows that were between: a caller who wants it on top raises it
+    ///   afterwards. Siblings keep their order among themselves, best effort;
+    /// - a call that finds the owner already set never places the window, except to finish an
+    ///   owner change a failed call left, which places it as an owner change does. Otherwise the
+    ///   window moves only through a band change: a promoted window goes into the topmost band, and
+    ///   a demoted window goes "above all non-topmost windows (that is, behind all topmost
+    ///   windows)", which puts it above an ordinary owner.
+    ///
+    /// It never activates, shows, hides, minimizes or restores a window; never moves a window other
+    /// than the window, its family and `R` (`R` moves at most one place down, to directly below
+    /// the window); never names a window of another thread or process; never reads the z-order;
+    /// and never leaves a window of another thread below its owner, or ordinary under a topmost
+    /// owner.
+    ///
+    /// The window loses `WS_EX_APPWINDOW` while it has an owner, and gets it back without one.
+    /// "If you want to dynamically change a window's style to one that does not support visible
+    /// taskbar buttons, you must hide the window first (by calling ShowWindow with SW_HIDE),
+    /// change the window style, and then show the window": set the owner while the window is
+    /// hidden if its taskbar button matters.
+    ///
+    /// ## Errors
+    ///
+    /// [`RequestError::NotSupported`], with nothing changed: a child or anchored window; a call
+    /// off the event loop's thread, or after the event loop is dropped; an owner of another
+    /// thread, or a message-only owner; the window itself, or a window it owns, directly or
+    /// through its owners; a `Some` whose change would leave a window of another thread that the
+    /// family owns below its owner or ordinary under a topmost owner, while that window is open.
+    ///
+    /// [`RequestError::Os`], with nothing changed: an owner that is not a window, or whose thread
+    /// cannot be read.
+    ///
+    /// `None` with such a window of another thread in the family still removes the owner, skips
+    /// the changes that window blocks and everything that depends on them, and returns
+    /// [`RequestError::NotSupported`]. The next call, owner or level, applies the skipped work
+    /// once that window is gone; until then a repeated call writes nothing.
+    ///
+    /// After a change has begun, a failed call returns [`RequestError::Os`] naming its step, and
+    /// so does a read-back that finds an owner or a band wrong. The window then has no owner, its
+    /// old owner, the new one, or one a window procedure gave it during the call, and it, or a
+    /// window of its family, may be below its owner or off its band. The next call with the same
+    /// argument redoes what is still owed: an owner change it left unfinished, the bands, and the
+    /// placements it left undone. The window's own placement above its owner is made by that call
+    /// when the failure left the owner change unfinished; otherwise by the next call on its owner,
+    /// or on a window above that, when winit created them. After interference by a window
+    /// procedure during the call, the repair is best effort.
+    ///
+    /// An owner that is already minimized when it becomes the owner hides the window at its next
+    /// minimize, not at once.
+    ///
+    /// [`RequestError::NotSupported`]: winit_core::error::RequestError::NotSupported
+    /// [`RequestError::Os`]: winit_core::error::RequestError::Os
+    fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError>;
+
     /// Shows or hides the background drop shadow for undecorated windows.
     ///
     /// Enabling the shadow causes a thin 1px line to appear on the top of the window.
@@ -374,6 +445,12 @@ impl WindowExtWindows for dyn CoreWindow + '_ {
     fn set_skip_taskbar(&self, skip: bool) {
         let window = self.cast_ref::<Window>().unwrap();
         window.set_skip_taskbar(skip)
+    }
+
+    #[inline]
+    fn set_owner_window(&self, owner: Option<HWND>) -> Result<(), RequestError> {
+        let window = self.cast_ref::<Window>().unwrap();
+        window.set_owner_window(owner)
     }
 
     #[inline]
