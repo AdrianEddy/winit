@@ -259,6 +259,37 @@ impl EventLoopRunner {
         lifetime
     }
 
+    /// How many events wait in the runner's queue: where a window's creation starts, so that the
+    /// events it sends before `create_window` returns can be told apart.
+    pub(crate) fn queued_events(&self) -> usize {
+        self.event_buffer.borrow().len()
+    }
+
+    /// Removes the events of the window `id` queued since the queue held `from` events: those of a
+    /// window whose creation was rolled back, which no window is to receive, though a later window
+    /// that gets the same handle gets the same id. A window destroyed during its creation ends its
+    /// events with `WindowEvent::Destroyed`: the events after it with that id are a later window's,
+    /// and stay. Events of other windows keep their places.
+    pub(crate) fn remove_window_events(&self, id: WindowId, from: usize) {
+        let hwnd = id.into_raw() as HWND;
+        let (mut at, mut ended) = (0, false);
+        self.event_buffer.borrow_mut().retain(|event| {
+            at += 1;
+            if at <= from || ended {
+                return true;
+            }
+            let theirs = match event {
+                Event::Window { window_id, event } => {
+                    ended = *window_id == id && matches!(event, WindowEvent::Destroyed);
+                    *window_id == id
+                },
+                Event::BufferedScaleFactorChanged(window, ..) => *window == hwnd,
+                Event::Device { .. } | Event::WakeUp => false,
+            };
+            !theirs
+        });
+    }
+
     pub(super) fn clipboard_window(&self) -> Option<WindowId> {
         let windows = self.windows.borrow();
         let registered = |id: &WindowId| windows.iter().any(|&(window, _)| window == *id);
