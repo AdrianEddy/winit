@@ -590,22 +590,40 @@ unsafe impl Send for WindowAttributesWindows {}
 unsafe impl Sync for WindowAttributesWindows {}
 
 impl WindowAttributesWindows {
-    /// Set an owner to the window to be created. Can be used to create a dialog box, for example.
-    /// This only works when [`WindowAttributes::with_parent_window`] isn't called or set to `None`.
-    /// Can be used in combination with
-    /// [`WindowExtWindows::set_enable(false)`][WindowExtWindows::set_enable] on the owner
-    /// window to create a modal dialog box.
+    /// Creates the window owned by `owner`. A child window named as the owner stands for its
+    /// top-level window. Not used when [`WindowAttributes::with_parent_window`] is set. The window
+    /// keeps the style its other attributes give it, has no `WS_EX_APPWINDOW`, and is topmost
+    /// exactly when its own level is always on top or `owner` is. An owner of another thread is
+    /// allowed, with Windows' own behaviour for it: the two threads' input queues are attached, and
+    /// a show of the window can wait on the owner's thread. winit does not place the window above
+    /// such an owner at creation. Windows places a new window by the creating thread's own windows,
+    /// so when that thread is not the foreground thread the window can stand below such an owner,
+    /// shown or hidden, until it is activated. If the owner or the band cannot be confirmed once
+    /// the window exists, creation fails with `CreateWindowError::Os`, and no event of that window
+    /// is delivered.
+    ///
+    /// A caller who wants a window without a caption uses `WindowType::Popup` or
+    /// `with_decorations(false)`. Can be used to create a dialog box, for example, and in
+    /// combination with [`WindowExtWindows::set_enable(false)`][WindowExtWindows::set_enable] on
+    /// the owner window to create a modal dialog box.
     ///
     /// From MSDN:
     /// - An owned window is always above its owner in the z-order.
     /// - The system automatically destroys an owned window when its owner is destroyed.
     /// - An owned window is hidden when its owner is minimized.
     ///
+    /// A window created under an owner of another thread is the exception described above, until it is activated.
+    ///
     /// For more information, see <https://docs.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
     ///
+    /// ## Errors
+    ///
+    /// Creation fails with `CreateWindowError::InvalidAttribute` when `owner` is not a window, is a
+    /// message-only window or a child of one, or is the desktop window.
+    ///
     /// [`WindowAttributes::with_parent_window`]: winit_core::window::WindowAttributes::with_parent_window
-    pub fn with_owner_window(mut self, parent: HWND) -> Self {
-        self.owner = Some(parent);
+    pub fn with_owner_window(mut self, owner: HWND) -> Self {
+        self.owner = Some(owner);
         self
     }
 
