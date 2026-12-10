@@ -133,10 +133,11 @@ fn a_window_created_visible_is_first_shown_after_its_creation_level() {
 }
 
 /// **The geometry of a window created visible**: a window created visible with a position and a
-/// size has both, as before, and its configuration requests them after its first show, in today's
-/// order: "Set visible before setting the size", and the position after the show, since a position
-/// set before it is overridden by the default cascade. Plant: a reordering that applies the size or
-/// position before the show (red: the size and position requested before the first show).
+/// size has both, as before. It is created at its position (`placement`), so its configuration
+/// requests no position, and it requests the size after its first show, in today's order: "Set
+/// visible before setting the size". Plants: a reordering that applies the size before the show
+/// (red: the size requested before the first show); the position requested after creation (red: a
+/// position request).
 #[test]
 fn a_window_created_visible_has_its_position_and_size() {
     ts::run(|fx| {
@@ -156,10 +157,9 @@ fn a_window_created_visible_has_its_position_and_size() {
         });
         let asked = |what| calls(&records, |call| *call == Call::Native { what, hwnd: wh });
         let (size, position) = (asked("size"), asked("position"));
-        let gate = !shown.is_empty() && !size.is_empty() && !position.is_empty();
-        assert!(gate, "gate: shown, sized and positioned: {records:?}");
+        assert!(!shown.is_empty() && !size.is_empty(), "gate: shown and sized: {records:?}");
         assert!(shown[0] < size[0], "the first show before the size: {records:?}");
-        assert!(shown[0] < position[0], "the first show before the position: {records:?}");
+        assert!(position.is_empty(), "no position request after creation: {records:?}");
     });
 }
 

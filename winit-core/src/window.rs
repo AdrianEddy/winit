@@ -274,7 +274,12 @@ impl WindowAttributes {
     ///   [`Window::set_outer_position`] after creating the window.
     /// - **Windows:** The top left corner position of the window title bar, the window's "outer"
     ///   position. There may be a small gap between this position and the window due to the
-    ///   specifics of the Window Manager.
+    ///   specifics of the Window Manager. A top-level window is created on the monitor that holds
+    ///   the position, with its surface size and frame at that monitor's DPI, or, when the window
+    ///   is then mostly on a monitor of another DPI, at the first DPI the window is mostly on a
+    ///   monitor of, found from monitor to monitor; with none found that way, its surface size is
+    ///   applied after creation at the DPI the window gets. A logical position is converted at the
+    ///   scale factor of a monitor it lands on at that scale factor, the primary monitor's first.
     /// - **X11:** The top left corner of the window, the window's "outer" position; with
     ///   `WindowAttributesX11::with_static_gravity`, the top left corner of the window's surface,
     ///   which the window manager keeps there with the frame around it.

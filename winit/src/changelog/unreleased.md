@@ -74,3 +74,6 @@ changelog entry.
 - On Windows, fix incorrect detection of the system theme.
 - On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
   client area in the window.
+- On Windows, create a window given a position on the monitor that holds it, at that monitor's DPI,
+  instead of on the default monitor and moving it there: on a monitor of another DPI, the move
+  rescaled the window, so a physical surface size came back multiplied by the ratio of the DPIs.
