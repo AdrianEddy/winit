@@ -113,3 +113,18 @@ pub unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
         }
     }
 }
+
+/// The system DPI: the DPI of every window where the system has no DPI per monitor, the screen's
+/// logical DPI for a DPI-aware process, and 96 for one that is not, as [`hwnd_dpi`] reads it then.
+pub fn system_dpi() -> u32 {
+    if unsafe { IsProcessDPIAware() } == false.into() {
+        return BASE_DPI;
+    }
+    let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+    if hdc.is_null() {
+        return BASE_DPI;
+    }
+    let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) as u32 };
+    unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
+    dpi
+}

@@ -11,7 +11,7 @@ use dpi::{
     LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size,
 };
 use tracing::warn;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, RECT, S_OK, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, S_OK, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
@@ -35,19 +35,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DestroyWindow,
-    EnableMenuItem, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
-    FlashWindowEx, GA_ROOT, GW_OWNER, GWL_USERDATA, GWLP_HINSTANCE, GetAncestor, GetCursorPos,
-    GetForegroundWindow, GetParent, GetPropW, GetSystemMenu, GetSystemMetrics, GetWindow,
-    GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible,
-    LoadCursorW, MENU_ITEM_STATE, MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
-    SetPropW, SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_NCLBUTTONDOWN, WM_SETICON, WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_SIZEBOX,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DestroyWindow, EnableMenuItem,
+    FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOT,
+    GW_OWNER, GWL_USERDATA, GWLP_HINSTANCE, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetParent, GetPropW, GetSystemMenu, GetSystemMetrics, GetWindow, GetWindowPlacement,
+    GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE,
+    MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+    SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetPropW,
+    SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SETICON,
+    WM_SYSCOMMAND, WNDCLASSEXW,
 };
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
@@ -1623,6 +1623,15 @@ pub(super) struct InitData<'a> {
     pub window_flags: WindowFlags,
     /// For a modal dialog: the owner window it disables while visible.
     pub modal_owner: Option<HWND>,
+    /// The window is created at its position (`init`): a dialog, relative to its parent, and a
+    /// top-level window given a position, on the monitor that holds it. It is not moved there
+    /// afterwards.
+    pub placed: bool,
+    /// The window is created at its surface size (a top-level window given a position, `init`): it
+    /// gets no `WM_SIZE` before its first show, and the size request after its creation changes its
+    /// size only for a window with no DPI of its own (`placement::creation_rect`), which that
+    /// request's `WM_SIZE` reports, so its surface size is read at `WM_CREATE`.
+    pub sized: bool,
     // outputs
     pub window: Option<Window>,
 }
@@ -1751,6 +1760,17 @@ impl InitData<'_> {
     pub unsafe fn on_create(&mut self) {
         let win = self.window.as_mut().expect("failed window creation");
 
+        // The surface size of a window created at its size (`sized`): created hidden, it gets no
+        // `WM_SIZE` before its first show, and the request after this changes its size only for a
+        // window with no DPI of its own, whose `WM_SIZE` then reports the new one.
+        if self.sized
+            && let Ok(rect) = util::WindowArea::Inner.get_rect(win.hwnd())
+        {
+            let size =
+                PhysicalSize::new((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
+            win.window_state_lock().surface_size = size;
+        }
+
         // making the window transparent
         if self.attributes.transparent && !self.win_attributes.no_redirection_bitmap {
             // Empty region for the blur effect, so the window is fully transparent
@@ -1824,9 +1844,8 @@ impl InitData<'_> {
         // };
         // dbg!(DwmExtendFrameIntoClientArea(win.hwnd(), &margins as *const _));
 
-        // Dialogs are already positioned at creation, see `init`.
-        let is_dialog = attributes.window_type == WindowType::Dialog;
-        if let Some(position) = attributes.position.filter(|_| !is_dialog) {
+        // A window placed at creation is where its position puts it, see `init`.
+        if let Some(position) = attributes.position.filter(|_| !self.placed) {
             #[cfg(test)]
             crate::bands::trace::native("position", win.hwnd());
             win.set_outer_position(position);
@@ -1941,6 +1960,12 @@ unsafe fn init(
     let fullscreen = attributes.fullscreen.clone();
     let maximized = attributes.maximized;
     let (style, ex_style) = window_flags.to_window_styles();
+    // The outer size of a surface at a DPI, for the window's styles: as `WindowFlags::adjust_rect`
+    // gives it once the window exists.
+    let decorated = window_flags.contains(WindowFlags::MARKER_DECORATIONS);
+    let outer_size = |size, dpi| {
+        placement::outer_size(size, style, ex_style, decorated, menu.is_some(), dpi)
+    };
 
     // Dialogs are placed at creation, relative to their parent (an explicit position is relative to
     // the parent's client area, otherwise the dialog is centered over the parent). This can't be
@@ -1958,31 +1983,51 @@ unsafe fn init(
 
         // The size the window gets in `on_created`.
         let size = initial_surface_size(&attributes, scale_factor).to_physical::<u32>(scale_factor);
-        let mut rect =
-            RECT { left: 0, top: 0, right: size.width as i32, bottom: size.height as i32 };
-
-        // Like `WindowFlags::adjust_rect`, which needs an existing window: an undecorated window
-        // has no frame, and the frame size depends on the DPI.
-        let mut frame_style = style;
-        if !window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
-            frame_style &= !(WS_CAPTION | WS_SIZEBOX);
-        }
-        let has_menu = menu.is_some().into();
-        unsafe {
-            match *util::ADJUST_WINDOW_RECT_EX_FOR_DPI {
-                Some(adjust) => adjust(&mut rect, frame_style, has_menu, ex_style, dpi),
-                None => AdjustWindowRectEx(&mut rect, frame_style, has_menu, ex_style),
-            }
-        };
-        let outer =
-            PhysicalSize::new((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
-        centered_over_parent(parent, outer)
+        centered_over_parent(parent, outer_size(size, dpi))
     });
-    let (x, y) = initial_position.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+
+    // A top-level window given a position is created at its rectangle on the monitor that holds
+    // the position, with its size and frame for that monitor's DPI (`placement`). A window
+    // positioned relative to a parent is not: a dialog is placed above, a child window and a
+    // popup after creation.
+    let placed_rect = attributes
+        .position
+        .filter(|_| !anchored && !window_flags.contains(WindowFlags::CHILD))
+        .map(|position| {
+            // A physical position is its own corner; only a logical one needs the monitors.
+            let monitors = match position {
+                Position::Logical(_) => placement::desktop_monitors(),
+                Position::Physical(_) => Vec::new(),
+            };
+            let corner = placement::creation_corner(position, &monitors);
+            let has_menu = menu.is_some();
+            let outer_size_at = |dpi| {
+                placement::creation_outer_size(
+                    &attributes, style, ex_style, decorated, has_menu, dpi,
+                )
+            };
+            let corner_dpi = placement::dpi_at_point(corner);
+            placement::creation_rect(corner, corner_dpi, outer_size_at, placement::dpi_at_rect)
+        });
+    let (x, y, width, height) = match (placed_rect, initial_position) {
+        (Some(rect), _) => (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+        (None, Some((x, y))) => (x, y, CW_USEDEFAULT, CW_USEDEFAULT),
+        (None, None) => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
+    };
+    let sized = placed_rect.is_some();
+    let placed = sized || is_dialog;
 
     let modal_owner = parent.filter(|_| is_dialog && attributes.modal);
-    let mut initdata =
-        InitData { runner, attributes, win_attributes, window_flags, modal_owner, window: None };
+    let mut initdata = InitData {
+        runner,
+        attributes,
+        win_attributes,
+        window_flags,
+        modal_owner,
+        placed,
+        sized,
+        window: None,
+    };
 
     // The events the window sends before it is returned are provisional: kept in their places in
     // the runner's queue if the creation succeeds, removed if it is rolled back.
@@ -1995,8 +2040,8 @@ unsafe fn init(
             style,
             x,
             y,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            width,
+            height,
             parent.unwrap_or_default(),
             menu.unwrap_or_default(),
             util::get_instance_handle(),
@@ -2348,8 +2393,12 @@ unsafe fn apply_ime_request(hwnd: HWND, state: &Mutex<WindowState>, request: &Im
     }
 }
 
+mod placement;
+
 #[cfg(test)]
 mod creation_tests;
+#[cfg(test)]
+mod placement_tests;
 
 #[cfg(test)]
 mod tests {
