@@ -648,10 +648,11 @@ impl WindowFlags {
 
                 let mut flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
 
-                // We generally don't want style changes here to affect window focus, but a window
-                // entering fullscreen must be activated (i.e. focused) so that it appears on top of
-                // the taskbar. Only then: any other change would activate a fullscreen window that
-                // is not active.
+                // We generally don't want style changes here to affect window focus, but a visible
+                // window entering fullscreen must be activated (i.e. focused) so that it appears on
+                // top of the taskbar, unless it is not to be activated. Only then: any other change
+                // would activate a fullscreen window that is not active, and a hidden window would
+                // be activated before its show.
                 let activates = activates_fullscreen(self, new);
                 if !activates {
                     flags |= SWP_NOACTIVATE;
@@ -880,13 +881,16 @@ fn apply_level(
 }
 
 /// Whether the frame refresh of a change from `old` to `new` activates the window: when a
-/// fullscreen flag enters, entering fullscreen or switching between exclusive and borderless. "If
-/// this flag [`SWP_NOACTIVATE`] is not set, the window is activated and moved to the top of either
-/// the topmost or non-topmost group".
+/// fullscreen flag enters, entering fullscreen or switching between exclusive and borderless, on a
+/// window that is visible and to be activated ([`WindowFlags::MARKER_ACTIVATE`]). "If this flag
+/// [`SWP_NOACTIVATE`] is not set, the window is activated and moved to the top of either the
+/// topmost or non-topmost group", hidden or not: a hidden window is activated by its show if it is
+/// to be activated, and a window that is not is never activated.
 pub(crate) fn activates_fullscreen(old: WindowFlags, new: WindowFlags) -> bool {
     let fullscreen =
         WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN;
-    !((new & fullscreen) - (old & fullscreen)).is_empty()
+    new.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE)
+        && !((new & fullscreen) - (old & fullscreen)).is_empty()
 }
 
 /// The window's own bottom call while it runs: the window's `WM_WINDOWPOSCHANGING` and
