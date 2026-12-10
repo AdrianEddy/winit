@@ -271,7 +271,9 @@ impl WindowAttributes {
     ///   position. The window title bar will be placed above it. The window will be positioned such
     ///   that it fits on screen, maintaining set `surface_size` if any. If you need to precisely
     ///   position the top left corner of the whole window you have to use
-    ///   [`Window::set_outer_position`] after creating the window.
+    ///   [`Window::set_outer_position`] after creating the window. A physical position and surface
+    ///   size are converted at the backing scale factor of the screen the position lands on at that
+    ///   scale factor, the main screen's first, whichever screen most of the window is on.
     /// - **Windows:** The top left corner position of the window title bar, the window's "outer"
     ///   position. There may be a small gap between this position and the window due to the
     ///   specifics of the Window Manager. A top-level window is created on the monitor that holds

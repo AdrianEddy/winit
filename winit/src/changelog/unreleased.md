@@ -77,3 +77,5 @@ changelog entry.
 - On Windows, create a window given a position on the monitor that holds it, at that monitor's DPI,
   instead of on the default monitor and moving it there: on a monitor of another DPI, the move
   rescaled the window, so a physical surface size came back multiplied by the ratio of the DPIs.
+- On macOS, convert a physical position and surface size given at window creation with the scale
+  factor of the screen the position is on, not the main screen's.

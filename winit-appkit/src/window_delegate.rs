@@ -50,6 +50,7 @@ use objc2_foundation::{
 use tracing::{debug_span, trace, warn};
 use winit_common::core_foundation::MainRunLoop;
 use winit_common::maximize;
+use winit_common::placement::{DesktopUnit, MonitorArea, monitor_holding};
 use winit_common::positioner::place_window;
 use winit_core::cursor::Cursor;
 use winit_core::data_transfer::DataTransferId;
@@ -703,6 +704,33 @@ impl Drop for WindowDelegate {
     }
 }
 
+/// The backing scale factor of the screen that holds `position`, a new window's requested
+/// top-left, or `None` when no screen does. The desktop is laid out in points, so a logical
+/// position is held by the one screen whose frame contains it, and a physical one by each screen
+/// it lands on at that screen's scale factor ([`monitor_holding`]): the main screen is tried
+/// first, whose scale factor converts a physical position when no screen holds it.
+fn holding_screen_scale_factor(position: Position, mtm: MainThreadMarker) -> Option<f64> {
+    let main = NSScreen::mainScreen(mtm);
+    let others = NSScreen::screens(mtm).into_iter().filter(|screen| Some(screen) != main.as_ref());
+    let screens: Vec<Retained<NSScreen>> = main.iter().cloned().chain(others).collect();
+    let areas: Vec<MonitorArea> = screens
+        .iter()
+        .map(|screen| {
+            let frame = screen.frame();
+            let origin = flip_window_screen_coordinates(frame);
+            MonitorArea {
+                x: origin.x,
+                y: origin.y,
+                width: frame.size.width,
+                height: frame.size.height,
+                scale_factor: screen.backingScaleFactor() as f64,
+            }
+        })
+        .collect();
+    let holder = monitor_holding(position, DesktopUnit::Logical, &areas)?;
+    Some(areas[holder].scale_factor)
+}
+
 fn new_window(
     app_state: &Rc<AppState>,
     attrs: &WindowAttributes,
@@ -724,9 +752,19 @@ fn new_window(
         let frame = match &screen {
             Some(screen) => screen.frame(),
             None => {
-                let scale_factor = NSScreen::mainScreen(mtm)
+                // A physical position and size are converted at the scale factor of the screen
+                // that holds the position, where the window is created; without a position, and
+                // for a window positioned relative to its parent, at the main screen's.
+                let main_scale_factor = NSScreen::mainScreen(mtm)
                     .map(|screen| screen.backingScaleFactor() as f64)
                     .unwrap_or(1.0);
+                let scale_factor = match attrs.position {
+                    _ if anchored && attrs.parent_window().is_some() => main_scale_factor,
+                    Some(position) => {
+                        holding_screen_scale_factor(position, mtm).unwrap_or(main_scale_factor)
+                    },
+                    None => main_scale_factor,
+                };
                 let size = match attrs.surface_size {
                     Some(size) => {
                         let size = size.to_logical(scale_factor);

@@ -118,6 +118,7 @@ winit-common = { workspace = true, features = [
     "core-foundation",
     "event-handler",
     "foundation",
+    "placement",
     "positioner",
 ] }
 
