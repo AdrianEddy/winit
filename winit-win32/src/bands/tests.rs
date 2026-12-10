@@ -1237,36 +1237,49 @@ fn bottom_after_mark(records: &[Record], w: HWND, name: &'static str) -> bool {
 }
 
 /// **Borderless fullscreen**: a visible, inactive always-on-bottom window at the bottom enters
-/// borderless fullscreen. The frame refresh's activation moves it, which owes its bottom level;
-/// the bottom step runs at the end of `set_fullscreen`'s work, after its taskbar mark and bounds
-/// call, so the window ends at the bottom owing nothing, and the next equal request sends nothing.
-/// Plants: the level owed only at winit's own shows (red: off the bottom after the change); the
-/// level call's end inside the flag change (red: the bottom call before the bounds call).
+/// borderless fullscreen. For a window to be activated, the frame refresh's activation moves it,
+/// which owes its bottom level; the bottom step runs at the end of `set_fullscreen`'s work, after
+/// its taskbar mark and bounds call, so the window ends at the bottom owing nothing, and the next
+/// equal request sends nothing. A window not to be activated is not moved: it stays at the bottom,
+/// owing nothing, with no bottom call. Plants: the level owed only at winit's own shows (red: off
+/// the bottom after the change); the level call's end inside the flag change (red: the bottom
+/// call before the bounds call); the refresh activating a window not to be activated (red: that
+/// window moved, its level applied again).
 #[test]
 fn level_borderless_fullscreen_owes_the_bottom_level() {
     ts::run(|fx| {
-        let attributes =
-            ts::attributes(NONE).with_window_level(WindowLevel::AlwaysOnBottom).with_active(false);
-        let w = fx.window(attributes);
-        w.set_visible(true);
-        let xa = active_window();
-        let names = [("W", w.hwnd()), ("XA", xa)];
-        let gate = ts::labelled_order(&names);
-        assert!(ts::at_bottom(w.hwnd()) && !w.state().bottom_owed, "gate: at the bottom: {gate}");
+        for to_be_activated in [true, false] {
+            let attributes = ts::attributes(NONE)
+                .with_window_level(WindowLevel::AlwaysOnBottom)
+                .with_active(to_be_activated);
+            let w = fx.window(attributes);
+            w.set_visible(true);
+            let xa = active_window();
+            let names = [("W", w.hwnd()), ("XA", xa)];
+            let gate = ts::labelled_order(&names);
+            let case = format!("to be activated {to_be_activated}");
+            let at_bottom = ts::at_bottom(w.hwnd()) && !w.state().bottom_owed;
+            assert!(at_bottom, "{case}: gate: at the bottom: {gate}");
 
-        trace::start();
-        w.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        let records = trace::take();
-        assert_eq!(bottom_calls(&records, w.hwnd()), 1, "applied once");
-        assert!(
-            bottom_after_mark(&records, w.hwnd(), "fullscreen moves done"),
-            "after the bounds call"
-        );
-        let order = ts::labelled_order(&names);
-        assert!(ts::at_bottom(w.hwnd()) && !w.state().bottom_owed, "at the bottom: {order}");
+            trace::start();
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            let records = trace::take();
+            let order = ts::labelled_order(&names);
+            if to_be_activated {
+                assert_eq!(bottom_calls(&records, w.hwnd()), 1, "{case}: applied once");
+                let after = bottom_after_mark(&records, w.hwnd(), "fullscreen moves done");
+                assert!(after, "{case}: after the bounds call");
+            } else {
+                assert_eq!(bottom_calls(&records, w.hwnd()), 0, "{case}: not moved: {order}");
+            }
+            let at_bottom = ts::at_bottom(w.hwnd()) && !w.state().bottom_owed;
+            assert!(at_bottom, "{case}: at the bottom: {order}");
 
-        w.set_window_level(WindowLevel::AlwaysOnBottom);
-        assert_eq!(bottom_calls(&trace::take(), w.hwnd()), 0, "nothing owed");
+            w.set_window_level(WindowLevel::AlwaysOnBottom);
+            assert_eq!(bottom_calls(&trace::take(), w.hwnd()), 0, "{case}: nothing owed");
+            drop(w);
+            ts::destroy(xa);
+        }
     });
 }
 

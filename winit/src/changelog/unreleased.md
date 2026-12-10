@@ -79,3 +79,6 @@ changelog entry.
   rescaled the window, so a physical surface size came back multiplied by the ratio of the DPIs.
 - On macOS, convert a physical position and surface size given at window creation with the scale
   factor of the screen the position is on, not the main screen's.
+- On Windows, entering fullscreen, through `Window::set_fullscreen` or at creation, no longer
+  activates a hidden window, which its show activates, nor a window created with
+  `WindowAttributes::with_active(false)`, and leaving fullscreen no longer shows a hidden window.

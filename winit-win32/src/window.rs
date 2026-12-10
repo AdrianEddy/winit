@@ -43,8 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE,
     MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE, PeekMessageW, PostMessageW,
     RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
-    SM_DIGITIZER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetPropW,
+    SM_DIGITIZER, SW_HIDE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetPropW,
     SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SETICON,
     WM_SYSCOMMAND, WNDCLASSEXW,
@@ -1200,8 +1200,14 @@ impl CoreWindow for Window {
                     let position: (i32, i32) = monitor.position().unwrap_or_default().into();
                     let size: (u32, u32) = monitor.size().into();
 
-                    // The bounds call activates the window, which can hand the default IME window
-                    // over.
+                    // The bounds call activates a visible window that is to be activated, as the
+                    // frame refresh does (`activates_fullscreen`), which can hand the default IME
+                    // window over; it activates no other.
+                    let flags = window_state.lock().unwrap().window_flags;
+                    let mut bounds_flags = SWP_ASYNCWINDOWPOS | SWP_NOZORDER;
+                    if !flags.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE) {
+                        bounds_flags |= SWP_NOACTIVATE;
+                    }
                     #[cfg(test)]
                     crate::bands::trace::native("fullscreen bounds", window.hwnd());
                     crate::bands::activating(&mut level, || unsafe {
@@ -1212,7 +1218,7 @@ impl CoreWindow for Window {
                             position.1,
                             size.0 as i32,
                             size.1 as i32,
-                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
+                            bounds_flags,
                         ) != 0
                     });
                     if gone() {
@@ -1223,10 +1229,23 @@ impl CoreWindow for Window {
                 },
                 None => {
                     let mut window_state_lock = window_state.lock().unwrap();
-                    if let Some(SavedWindow { placement }) = window_state_lock.saved_window.take() {
+                    if let Some(SavedWindow { mut placement }) =
+                        window_state_lock.saved_window.take()
+                    {
+                        // A hidden window stays hidden: the saved show command, `SW_SHOWNORMAL`
+                        // or `SW_SHOWMAXIMIZED`, would show and activate it. Its saved placement
+                        // is restored with `SW_HIDE`: its normal rectangle, or, for a window
+                        // maximized before fullscreen, its maximized rectangle, the normal one
+                        // kept for its restore. Its maximized state is its flag, which its show
+                        // applies, as for any hidden window.
+                        let hidden =
+                            !window_state_lock.window_flags.contains(WindowFlags::VISIBLE);
+                        if hidden {
+                            placement.showCmd = SW_HIDE as u32;
+                        }
                         drop(window_state_lock);
-                        // The restore applies the saved show command, which can activate the
-                        // window and hand the default IME window over.
+                        // The restore applies the saved show command, which can activate a
+                        // visible window and hand the default IME window over.
                         #[cfg(test)]
                         crate::bands::trace::native("placement restore", window.hwnd());
                         crate::bands::activating(&mut level, || unsafe {
@@ -2110,9 +2129,14 @@ unsafe fn init(
     // Need to set FULLSCREEN or MAXIMIZED after CreateWindowEx
     // This is because if the size is changed in WM_CREATE, the restored size will be stored in that
     // size.
+    // A window created fullscreen is activated as `set_fullscreen` activates one: only when it is
+    // visible and to be activated. A hidden one is activated by its show, if it is to be.
     if fullscreen.is_some() {
         win.set_fullscreen(fullscreen);
-        unsafe { activate_window(win.window.hwnd()) };
+        let flags = win.window_state_lock().window_flags;
+        if flags.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE) {
+            unsafe { activate_window(win.window.hwnd()) };
+        }
     } else if maximized {
         win.set_maximized(true);
     }
