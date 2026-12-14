@@ -342,6 +342,23 @@ impl Drop for Window {
         let window = &self.0;
         let xconn = &window.xconn;
 
+        // A destroyed window is gone, and its XID may have been allocated again, to a window
+        // created since: send nothing that names it. The desktop video mode that its exclusive
+        // fullscreen changed is the CRTC's, and is restored all the same, if the display's
+        // configuration still allows it.
+        let mut shared_state = window.shared_state_lock();
+        if shared_state.destroyed {
+            let video_mode = shared_state.desktop_video_mode.take();
+            drop(shared_state);
+            if let Some((monitor_id, mode_id)) = video_mode
+                && let Err(err) = xconn.set_crtc_config(monitor_id, mode_id)
+            {
+                warn!("failed to restore desktop video mode: {err}");
+            }
+            return;
+        }
+        drop(shared_state);
+
         // Restore the video mode on drop.
         if let Some(Fullscreen::Exclusive(..)) = window.fullscreen() {
             window.set_fullscreen(None);
@@ -381,6 +398,9 @@ pub struct SharedState {
     pub surface_resize_increments: Option<Size>,
     pub base_size: Option<Size>,
     pub visibility: Visibility,
+    // Whether the window is gone: its `DestroyNotify` was handled, or its XID was allocated again,
+    // for a window being created.
+    pub destroyed: bool,
     pub has_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
@@ -406,6 +426,7 @@ impl SharedState {
         Mutex::new(SharedState {
             last_monitor,
             visibility,
+            destroyed: false,
 
             is_resizable: window_attributes.resizable,
             is_decorated: window_attributes.decorations,
@@ -440,6 +461,8 @@ unsafe impl Sync for UnownedWindow {}
 pub struct UnownedWindow {
     pub(crate) xconn: Arc<XConnection>, // never changes
     xwindow: xproto::Window,            // never changes
+    /// The sequence number of the window's `CreateWindow` request.
+    create_sequence: u64, // never changes
     #[allow(dead_code)]
     visual: u32, // never changes
     root: xproto::Window,               // never changes
@@ -635,9 +658,21 @@ impl UnownedWindow {
         let parent = x11_attributes.embed_window.unwrap_or(root);
 
         // finally creating the window
-        let xwindow = {
+        let (xwindow, create_sequence) = {
             let (x, y) = position.map_or((0, 0), Into::into);
             let wid = leap!(xconn.xcb_connection().generate_id());
+            // The server issues an XID again only once the window it named is destroyed: a window
+            // still registered under this one is gone, and its `DestroyNotify`, generated before
+            // this window's creation, will be ignored. Its drop must not name the XID, which this
+            // window is about to have.
+            let previous = event_loop
+                .windows
+                .borrow()
+                .get(&WindowId::from_raw(wid as _))
+                .and_then(|previous| previous.upgrade());
+            if let Some(previous) = previous {
+                previous.shared_state_lock().destroyed = true;
+            }
             let result = xconn.xcb_connection().create_window(
                 depth,
                 wid,
@@ -651,9 +686,11 @@ impl UnownedWindow {
                 visual,
                 &window_attributes,
             );
-            leap!(leap!(result).check());
+            let cookie = leap!(result);
+            let sequence = cookie.sequence_number();
+            leap!(cookie.check());
 
-            wid
+            (wid, sequence)
         };
 
         // The COPY_FROM_PARENT is a special value for the visual used to copy
@@ -671,6 +708,7 @@ impl UnownedWindow {
         let mut window = UnownedWindow {
             xconn: Arc::clone(xconn),
             xwindow: xwindow as xproto::Window,
+            create_sequence,
             visual,
             root,
             screen_id,
@@ -937,6 +975,13 @@ impl UnownedWindow {
 
     pub(super) fn shared_state_lock(&self) -> MutexGuard<'_, SharedState> {
         self.shared_state.lock().unwrap()
+    }
+
+    /// Whether an event whose sequence number is `sequence` was generated before this window was
+    /// created: an event carries the sequence number of the last request the server had processed
+    /// for the client. One that names the window's XID is then about an earlier window that had it.
+    pub(crate) fn created_after(&self, sequence: u64) -> bool {
+        sequence < self.create_sequence
     }
 
     fn set_pid(&self) -> Result<Option<VoidCookie<'_>>, X11Error> {

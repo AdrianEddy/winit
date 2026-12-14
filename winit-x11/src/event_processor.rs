@@ -86,6 +86,9 @@ pub struct EventProcessor {
     pub xmodmap: util::ModifierKeymap,
     pub is_composing: bool,
     pub timestamp_extender: Cell<TimeStampExtender>,
+    /// The highest sequence number among the events pulled so far, which an event's serial is
+    /// widened against where Xlib keeps only its low 32 bits ([`widen_serial`]).
+    pub max_event_sequence: u64,
 }
 
 impl EventProcessor {
@@ -350,7 +353,15 @@ impl EventProcessor {
             ) != 0
         };
 
-        event_initialized.then(|| unsafe { event_ptr.assume_init_mut() })
+        event_initialized.then(|| {
+            let xev = unsafe { event_ptr.assume_init_mut() };
+            // Every event pulled moves the reference on, so that the next serial is widened
+            // against a recent one.
+            let any: &XAnyEvent = xev.as_ref();
+            let sequence = widen_serial(any.serial, self.max_event_sequence);
+            self.max_event_sequence = self.max_event_sequence.max(sequence);
+            xev
+        })
     }
 
     pub fn init_device(&self, device: xinput::DeviceId) {
@@ -987,8 +998,30 @@ impl EventProcessor {
     }
 
     fn destroy_notify(&self, xev: &XDestroyWindowEvent, app: &mut dyn ApplicationHandler) {
+        // Sent by a client (`SendEvent`), it proves no destruction.
+        if xev.send_event == xlib::True {
+            return;
+        }
+
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
+
+        // A destroyed window's XID can be issued again, so an event generated before the window
+        // registered under it was created is about an earlier window: the registered one stays,
+        // and isn't destroyed. Otherwise a registered window was destroyed before its drop, by
+        // another client or with its parent: its drop must not name the window, whose XID is free
+        // to be allocated again.
+        let sequence = widen_serial(xev.serial, self.max_event_sequence);
+        let stale = self.with_window(window, |window| {
+            let stale = window.created_after(sequence);
+            if !stale {
+                window.shared_state_lock().destroyed = true;
+            }
+            stale
+        });
+        if stale == Some(true) {
+            return;
+        }
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
@@ -2118,6 +2151,38 @@ fn composing_key_action(text: String) -> ComposingKeyAction {
         Some(_) => ComposingKeyAction::Commit(text),
     }
 }
+
+/// The sequence number of an event whose Xlib serial is `serial`, given `reference`, the highest
+/// sequence number among the events pulled before it.
+///
+/// An event carries the sequence number of the last request the server had processed for the
+/// client. Xlib keeps it in the event's serial, an `unsigned long`: all of it where that is 64 bits
+/// wide, its low 32 bits where it is 32 bits wide, which [`widen_sequence`] widens. That is exact
+/// unless the event and `reference` are 2^31 or more requests apart.
+// Conversion needed on 32-bit targets.
+#[allow(clippy::useless_conversion)]
+fn widen_serial(serial: c_ulong, reference: u64) -> u64 {
+    widen_sequence(u64::from(serial), c_ulong::BITS, reference)
+}
+
+/// The sequence number whose low `serial_bits` bits are `serial`, nearest `reference`, as x11rb
+/// widens the 32-bit sequence numbers that libxcb reports. A 64-bit serial is the whole sequence
+/// number. A narrower one is exact for a sequence number less than `2^(serial_bits - 1)` away from
+/// `reference`, and ambiguous beyond.
+fn widen_sequence(serial: u64, serial_bits: u32, reference: u64) -> u64 {
+    if serial_bits == u64::BITS {
+        return serial;
+    }
+
+    let unused = u64::BITS - serial_bits;
+    // The distance from `reference`, wrapping in `serial_bits` bits.
+    let offset = ((serial << unused).wrapping_sub(reference << unused) as i64) >> unused;
+    // No sequence number is negative: the nearest is then `serial` itself.
+    reference.checked_add_signed(offset).unwrap_or(serial)
+}
+
+#[cfg(test)]
+mod serial_tests;
 
 #[cfg(test)]
 mod tests {

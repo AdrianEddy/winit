@@ -422,6 +422,8 @@ impl EventLoop {
             modifiers: Default::default(),
             is_composing: false,
             timestamp_extender: Default::default(),
+            // The connection was opened for this event loop, and numbers its requests from 0.
+            max_event_sequence: 0,
         };
 
         // Register for device hotplug events
