@@ -418,6 +418,8 @@ impl EventLoop {
             active_window: None,
             modifiers: Default::default(),
             is_composing: false,
+            // The connection was opened for this event loop, and numbers its requests from 0.
+            max_event_sequence: 0,
         };
 
         // Register for device hotplug events
