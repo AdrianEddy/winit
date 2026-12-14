@@ -30,6 +30,18 @@ impl GetPropertyError {
             false
         }
     }
+
+    /// Whether the property could not be read because `window` does not exist
+    /// ([`X11Error::names_destroyed_window`]).
+    pub fn names_destroyed_window(&self, window: xproto::Window) -> bool {
+        match self {
+            GetPropertyError::X11rbError(error) => match &**error {
+                ReplyError::X11Error(error) => is_missing_window_error(error, window),
+                ReplyError::ConnectionError(_) => false,
+            },
+            _ => false,
+        }
+    }
 }
 
 impl<T: Into<ReplyError>> From<T> for GetPropertyError {

@@ -674,11 +674,10 @@ impl EventLoop {
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {
+            let xwindow = window_id.into_raw() as xproto::Window;
             let token = self
                 .event_processor
-                .with_window(window_id.into_raw() as xproto::Window, |window| {
-                    window.generate_activation_token()
-                });
+                .with_window(xwindow, |window| window.generate_activation_token());
 
             match token {
                 Some(Ok(token)) => {
@@ -688,6 +687,10 @@ impl EventLoop {
                     };
                     app.window_event(&self.event_processor.target, window_id, event);
                 },
+                // Another client destroyed the window after the events were drained: it is still
+                // registered, and its `DestroyNotify` follows. The request is dropped, as for a
+                // window no longer registered.
+                Some(Err(e)) if e.names_destroyed_window(xwindow) => {},
                 Some(Err(e)) => {
                     tracing::error!("Failed to get activation token: {}", e);
                 },
@@ -1177,6 +1180,23 @@ impl std::error::Error for X11Error {
     }
 }
 
+impl X11Error {
+    /// Whether this is the server's report that `window` does not exist: `BadWindow`, or
+    /// `BadDrawable` from a request that takes a drawable, with `window` as the bad value.
+    ///
+    /// Another client can destroy one of our windows at any time, with `DestroyWindow` (as
+    /// `xdotool windowclose` sends). An event about the window that was queued before then is
+    /// still handled, and the requests its handler makes for the window fail so, ahead of the
+    /// window's `DestroyNotify`.
+    pub(crate) fn names_destroyed_window(&self, window: xproto::Window) -> bool {
+        match self {
+            X11Error::X11(error) => util::is_missing_window_error(error, window),
+            X11Error::GetProperty(error) => error.names_destroyed_window(window),
+            _ => false,
+        }
+    }
+}
+
 impl From<XError> for X11Error {
     fn from(e: XError) -> Self {
         X11Error::Xlib(e)
@@ -1255,6 +1275,27 @@ impl<E: fmt::Debug> CookieResultExt for Result<VoidCookie<'_>, E> {
         self.expect(msg).ignore_error()
     }
 }
+
+/// Extension trait for the result of requests naming one of our windows, which another client can
+/// destroy at any time.
+pub(crate) trait WindowResultExt<T> {
+    /// The value, or `None` where `window` is gone ([`X11Error::names_destroyed_window`]): its
+    /// `DestroyNotify` follows. Any other error panics with `msg`, as [`Result::expect`] does.
+    fn expect_unless_destroyed(self, window: xproto::Window, msg: &str) -> Option<T>;
+}
+
+impl<T> WindowResultExt<T> for Result<T, X11Error> {
+    #[track_caller]
+    fn expect_unless_destroyed(self, window: xproto::Window, msg: &str) -> Option<T> {
+        match self {
+            Err(err) if err.names_destroyed_window(window) => None,
+            result => Some(result.expect(msg)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod destroyed_window_error_tests;
 
 pub(crate) fn mkwid(w: xproto::Window) -> winit_core::window::WindowId {
     winit_core::window::WindowId::from_raw(w as _)

@@ -131,22 +131,29 @@ impl XConnection {
         self.xcb_connection().get_geometry(window)?.reply().map_err(Into::into)
     }
 
-    fn get_frame_extents(&self, window: xproto::Window) -> Option<FrameExtents> {
+    /// The frame extents the window manager set on `window`, if it did. Fails only where `window`
+    /// is gone ([`X11Error::names_destroyed_window`]).
+    fn get_frame_extents(&self, window: xproto::Window) -> Result<Option<FrameExtents>, X11Error> {
         let atoms = self.atoms();
         let extents_atom = atoms[_NET_FRAME_EXTENTS];
 
         if !hint_is_supported(extents_atom) {
-            return None;
+            return Ok(None);
         }
 
         // Of the WMs tested, xmonad, i3, dwm, IceWM (1.3.x and earlier), and blackbox don't
         // support this. As this is part of EWMH (Extended Window Manager Hints), it's likely to
         // be unsupported by many smaller WMs.
-        let extents: Option<Vec<u32>> = self
-            .get_property(window, extents_atom, xproto::Atom::from(xproto::AtomEnum::CARDINAL))
-            .ok();
+        let extents: Option<Vec<u32>> = match self.get_property(
+            window,
+            extents_atom,
+            xproto::Atom::from(xproto::AtomEnum::CARDINAL),
+        ) {
+            Err(err) if err.names_destroyed_window(window) => return Err(err.into()),
+            extents => extents.ok(),
+        };
 
-        extents.and_then(|extents| {
+        Ok(extents.and_then(|extents| {
             if extents.len() >= 4 {
                 Some(FrameExtents {
                     left: extents[0],
@@ -157,7 +164,7 @@ impl XConnection {
             } else {
                 None
             }
-        })
+        }))
     }
 
     pub fn is_top_level(&self, window: xproto::Window, root: xproto::Window) -> Option<bool> {
@@ -196,11 +203,14 @@ impl XConnection {
         Ok(outer_window)
     }
 
+    /// The frame extents of `window`, from the window manager's `_NET_FRAME_EXTENTS` or from the
+    /// window hierarchy. Fails where a request it needs fails: where `window` is gone, with an
+    /// error that [names it destroyed](X11Error::names_destroyed_window).
     pub fn get_frame_extents_heuristic(
         &self,
         window: xproto::Window,
         root: xproto::Window,
-    ) -> FrameExtentsHeuristic {
+    ) -> Result<FrameExtentsHeuristic, X11Error> {
         use self::FrameExtentsHeuristicPath::*;
 
         // Position relative to root window.
@@ -208,15 +218,12 @@ impl XConnection {
         // isn't nested are outlined in the comments throughout this function, but in addition to
         // that, fullscreen windows often aren't nested.
         let (inner_y_rel_root, child) = {
-            let coords = self
-                .translate_coords_root(window, root)
-                .expect("Failed to translate window coordinates");
+            let coords = self.translate_coords_root(window, root)?;
             (coords.dst_y, coords.child)
         };
 
         let (width, height, border) = {
-            let inner_geometry =
-                self.get_geometry(window).expect("Failed to get inner window geometry");
+            let inner_geometry = self.get_geometry(window)?;
             (inner_geometry.width, inner_geometry.height, inner_geometry.border_width)
         };
 
@@ -228,7 +235,7 @@ impl XConnection {
         let nested = !(window == child || self.is_top_level(child, root) == Some(true));
 
         // Hopefully the WM supports EWMH, allowing us to get exact info on the window frames.
-        if let Some(mut frame_extents) = self.get_frame_extents(window) {
+        if let Some(mut frame_extents) = self.get_frame_extents(window)? {
             // Mutter/Muffin/Budgie and Marco preserve their decorated frame extents when
             // decorations are disabled, but since the window becomes un-nested, it's easy to
             // catch.
@@ -254,16 +261,14 @@ impl XConnection {
             //   fairly unique concept of window position; it interprets positions given to
             //   XMoveWindow as a client area position rather than a position of the overall window.
 
-            FrameExtentsHeuristic { frame_extents, heuristic_path: Supported }
+            Ok(FrameExtentsHeuristic { frame_extents, heuristic_path: Supported })
         } else if nested {
             // If the position value we have is for a nested window used as the client area, we'll
             // just climb up the hierarchy and get the geometry of the outermost window we're
             // nested in.
-            let outer_window =
-                self.climb_hierarchy(window, root).expect("Failed to climb window hierarchy");
+            let outer_window = self.climb_hierarchy(window, root)?;
             let (outer_y, outer_width, outer_height) = {
-                let outer_geometry =
-                    self.get_geometry(outer_window).expect("Failed to get outer window geometry");
+                let outer_geometry = self.get_geometry(outer_window)?;
                 (outer_geometry.y, outer_geometry.width, outer_geometry.height)
             };
 
@@ -279,12 +284,12 @@ impl XConnection {
             let bottom = diff_y.saturating_sub(offset_y);
 
             let frame_extents = FrameExtents::new(left, right, top, bottom);
-            FrameExtentsHeuristic { frame_extents, heuristic_path: UnsupportedNested }
+            Ok(FrameExtentsHeuristic { frame_extents, heuristic_path: UnsupportedNested })
         } else {
             // This is the case for xmonad and dwm, AKA the only WMs tested that supplied a
             // border value. This is convenient, since we can use it to get an accurate frame.
             let frame_extents = FrameExtents::from_border(border.into());
-            FrameExtentsHeuristic { frame_extents, heuristic_path: UnsupportedBordered }
+            Ok(FrameExtentsHeuristic { frame_extents, heuristic_path: UnsupportedBordered })
         }
     }
 }

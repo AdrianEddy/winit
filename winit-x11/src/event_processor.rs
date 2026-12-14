@@ -41,7 +41,7 @@ use crate::data_transfer::{
 };
 use crate::event_loop::{
     ALL_DEVICES, ActiveEventLoop, CookieResultExt, Device, DeviceInfo, DeviceType,
-    ScrollOrientation, mkdid, mkwid,
+    ScrollOrientation, WindowResultExt, mkdid, mkwid,
 };
 use crate::ime::{ImeEvent, ImeEventReceiver, ImeReceiver, ImeRequest};
 use crate::util;
@@ -525,11 +525,16 @@ impl EventProcessor {
             let x = (packed_coordinates >> 16) as i16;
             let y = (packed_coordinates & 0xffff) as i16;
 
-            let coords = self
+            // A window destroyed while the message was queued is no drop target: no `XdndStatus`
+            // names it.
+            let Some(coords) = self
                 .target
                 .xconn
                 .translate_coords(self.target.root, window, x, y)
-                .expect("Failed to translate window coordinates");
+                .expect_unless_destroyed(window, "Failed to translate window coordinates")
+            else {
+                return;
+            };
 
             // Cautiously limit the scope of the `dnd` lock so we don't rely on `app.window_event`
             // never contending the lock.
@@ -850,19 +855,29 @@ impl EventProcessor {
 
         let position = window.shared_state_lock().position;
 
+        // Another client can destroy the window while this event is queued. The requests below then
+        // fail, and the event's work stops there: the window's `DestroyNotify` follows.
         let new_outer_position = if let (Some(position), false) = (position, moved) {
             position
         } else {
             let mut shared_state_lock = window.shared_state_lock();
 
             // We need to convert client area position to window position.
-            let frame_extents =
-                shared_state_lock.frame_extents.as_ref().cloned().unwrap_or_else(|| {
-                    let frame_extents =
-                        self.target.xconn.get_frame_extents_heuristic(xwindow, self.target.root);
+            let frame_extents = match shared_state_lock.frame_extents.as_ref().cloned() {
+                Some(frame_extents) => frame_extents,
+                None => {
+                    let Some(frame_extents) = self
+                        .target
+                        .xconn
+                        .get_frame_extents_heuristic(xwindow, self.target.root)
+                        .expect_unless_destroyed(xwindow, "Failed to get frame extents")
+                    else {
+                        return;
+                    };
                     shared_state_lock.frame_extents = Some(frame_extents.clone());
                     frame_extents
-                });
+                },
+            };
             let outer =
                 frame_extents.inner_pos_to_outer(new_inner_position.0, new_inner_position.1);
             shared_state_lock.position = Some(outer);
@@ -902,13 +917,18 @@ impl EventProcessor {
                 }
             };
             if last_scale_factor != new_scale_factor {
-                let (new_width, new_height) = window.adjust_for_dpi(
-                    last_scale_factor,
-                    new_scale_factor,
-                    width,
-                    height,
-                    &shared_state_lock,
-                );
+                let Some((new_width, new_height)) = window
+                    .adjust_for_dpi(
+                        last_scale_factor,
+                        new_scale_factor,
+                        width,
+                        height,
+                        &shared_state_lock,
+                    )
+                    .expect_unless_destroyed(xwindow, "Failed to update normal hints")
+                else {
+                    return;
+                };
 
                 let old_surface_size = PhysicalSize::new(width, height);
                 let new_surface_size = PhysicalSize::new(new_width, new_height);
@@ -926,10 +946,16 @@ impl EventProcessor {
                 drop(surface_size);
 
                 if new_surface_size != old_surface_size {
-                    window.request_surface_size_physical(
-                        new_surface_size.width,
-                        new_surface_size.height,
-                    );
+                    if window
+                        .request_surface_size_physical(
+                            new_surface_size.width,
+                            new_surface_size.height,
+                        )
+                        .expect_unless_destroyed(xwindow, "Failed to get window geometry")
+                        .is_none()
+                    {
+                        return;
+                    }
                     window.shared_state_lock().dpi_adjusted = Some(new_surface_size.into());
                     // if the DPI factor changed, force a resize event to ensure the logical
                     // size is computed with the right DPI factor
@@ -957,7 +983,13 @@ impl EventProcessor {
                 } else {
                     // Unlock shared state to prevent deadlock in callback below
                     drop(shared_state_lock);
-                    window.request_surface_size_physical(adjusted_size.0, adjusted_size.1);
+                    if window
+                        .request_surface_size_physical(adjusted_size.0, adjusted_size.1)
+                        .expect_unless_destroyed(xwindow, "Failed to get window geometry")
+                        .is_none()
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -966,7 +998,13 @@ impl EventProcessor {
 
         // Reload hittest.
         if hittest.unwrap_or(false) {
-            let _ = window.set_cursor_hittest(true);
+            let Some(size) = window
+                .surface_size_physical()
+                .expect_unless_destroyed(xwindow, "Failed to get window geometry")
+            else {
+                return;
+            };
+            let _ = window.set_input_shape(Some(size.into()));
         }
 
         if resized {
