@@ -20,6 +20,7 @@ mod window_property;
 mod wm;
 mod xmodmap;
 
+use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
 pub use self::cursor::*;
@@ -51,6 +52,17 @@ where
     T: Copy + PartialEq + BitAnd<T, Output = T>,
 {
     bitset & flag == flag
+}
+
+/// Whether the server's `error` reports that `window` does not exist: `BadWindow`, or `BadDrawable`
+/// from a request that takes a drawable, with `window` as the bad value. Neither error has another
+/// cause: the value "does not name a defined WINDOW" (or "WINDOW or PIXMAP", for a drawable; X11
+/// protocol, section 4, "Errors").
+pub(crate) fn is_missing_window_error(
+    error: &x11rb::x11_utils::X11Error,
+    window: xproto::Window,
+) -> bool {
+    matches!(error.error_kind, ErrorKind::Window | ErrorKind::Drawable) && error.bad_value == window
 }
 
 impl XConnection {
