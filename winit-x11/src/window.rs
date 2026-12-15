@@ -452,7 +452,33 @@ impl SharedState {
             reported_state: WindowState::empty(),
         })
     }
+
+    /// The window's surface size as winit last knew it, for a window the server no longer has:
+    /// the size of the last `ConfigureNotify` received, or `creation_size` before any.
+    fn last_known_surface_size(&self, creation_size: (u32, u32)) -> (u32, u32) {
+        self.size.unwrap_or(creation_size)
+    }
+
+    /// The window's outer size as winit last knew it: its last known surface size
+    /// ([`Self::last_known_surface_size`]) with the cached frame extents, or alone where none are
+    /// cached.
+    fn last_known_outer_size(&self, creation_size: (u32, u32)) -> (u32, u32) {
+        let (width, height) = self.last_known_surface_size(creation_size);
+        match &self.frame_extents {
+            Some(extents) => extents.surface_size_to_outer(width, height),
+            None => (width, height),
+        }
+    }
+
+    /// The surface's position in the window's frame as winit last knew it: the cached frame
+    /// extents' inset, or none where none are cached, as for a window without a frame.
+    fn last_known_surface_position(&self) -> (i32, i32) {
+        self.frame_extents.as_ref().map_or((0, 0), |extents| extents.surface_position())
+    }
 }
+
+#[cfg(test)]
+mod destroyed_window_geometry_tests;
 
 unsafe impl Send for UnownedWindow {}
 unsafe impl Sync for UnownedWindow {}
@@ -471,6 +497,9 @@ pub struct UnownedWindow {
     sync_counter_id: Option<NonZeroU32>, // never changes
     /// The window asked for `StaticGravity` (`WindowAttributesX11::with_static_gravity`).
     static_gravity: bool, // never changes
+    /// The surface size the window was created with: winit's last known size of it until a
+    /// `ConfigureNotify` reports one ([`SharedState::last_known_surface_size`]).
+    creation_size: (u32, u32), // never changes
     selected_cursor: Mutex<SelectedCursor>,
     cursor_grabbed_mode: Mutex<CursorGrabMode>,
     #[allow(clippy::mutex_atomic)]
@@ -714,6 +743,7 @@ impl UnownedWindow {
             screen_id,
             sync_counter_id: None,
             static_gravity: x11_attributes.static_gravity,
+            creation_size: dimensions,
             selected_cursor: Default::default(),
             cursor_grabbed_mode: Mutex::new(CursorGrabMode::None),
             cursor_visible: Mutex::new(true),
@@ -1229,7 +1259,33 @@ impl UnownedWindow {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        self.change_fullscreen(fullscreen).expect("Failed to change window fullscreen state");
+        // Entering a fullscreen reads the window's state and position: a window another client
+        // destroyed stops at the read that finds it gone, and its `DestroyNotify` follows.
+        // Leaving makes no request that can find the window gone.
+        let exclusive = matches!(fullscreen, Some(Fullscreen::Exclusive(..)));
+        let changed = self
+            .change_fullscreen(fullscreen)
+            .expect_unless_destroyed(self.xwindow, "Failed to change window fullscreen state");
+        if changed.is_none() && exclusive {
+            // An exclusive entry switches the video mode before those reads. For a window gone,
+            // that fullscreen ends here: its record is cleared, and the desktop video mode
+            // restored on the monitor's CRTC, with no request naming the window. A later leave,
+            // or the drop, then has nothing to restore.
+            let mut shared_state = self.shared_state_lock();
+            let video_mode = match shared_state.fullscreen {
+                Some(Fullscreen::Exclusive(..)) => {
+                    shared_state.fullscreen = None;
+                    shared_state.desktop_video_mode.take()
+                },
+                _ => None,
+            };
+            drop(shared_state);
+            if let Some((monitor_id, mode_id)) = video_mode
+                && let Err(err) = self.xconn.set_crtc_config(monitor_id, mode_id)
+            {
+                warn!("failed to restore desktop video mode: {err}");
+            }
+        }
     }
 
     fn change_fullscreen(&self, fullscreen: Option<Fullscreen>) -> Result<(), X11Error> {
@@ -1584,7 +1640,7 @@ impl UnownedWindow {
 
     fn set_decorations_inner(&self, decorations: bool) -> Result<VoidCookie<'_>, X11Error> {
         self.shared_state_lock().is_decorated = decorations;
-        let mut hints = self.xconn.get_motif_hints(self.xwindow);
+        let mut hints = self.xconn.get_motif_hints(self.xwindow).unwrap_or_default();
 
         hints.set_decorations(decorations);
 
@@ -1605,7 +1661,7 @@ impl UnownedWindow {
     }
 
     fn set_maximizable_inner(&self, maximizable: bool) -> Result<VoidCookie<'_>, X11Error> {
-        let mut hints = self.xconn.get_motif_hints(self.xwindow);
+        let mut hints = self.xconn.get_motif_hints(self.xwindow)?;
 
         hints.set_maximizable(maximizable);
 
@@ -1765,15 +1821,20 @@ impl UnownedWindow {
         }
     }
 
+    /// The frame's position, read from the server. For a window another client destroyed, the
+    /// server's error: the window's `DestroyNotify` follows.
     #[inline]
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, RequestError> {
         let extents = self.shared_state_lock().frame_extents.clone();
         if let Some(extents) = extents {
-            let (x, y) =
-                self.inner_position_physical().expect("Failed to translate window coordinates");
+            let (x, y) = self.inner_position_physical().expect_or_os_error_if_destroyed(
+                self.xwindow,
+                "Failed to translate window coordinates",
+            )?;
             Ok(extents.inner_pos_to_outer(x, y).into())
         } else {
-            self.update_cached_frame_extents().expect("Failed to get frame extents");
+            self.update_cached_frame_extents()
+                .expect_or_os_error_if_destroyed(self.xwindow, "Failed to get frame extents")?;
             self.outer_position()
         }
     }
@@ -1784,13 +1845,22 @@ impl UnownedWindow {
             .map(|coords| (coords.dst_x.into(), coords.dst_y.into()))
     }
 
+    /// The surface's position in the window's frame. For a window another client destroyed, the
+    /// last known one ([`SharedState::last_known_surface_position`]): the window's `DestroyNotify`
+    /// follows.
     #[inline]
     pub fn surface_position(&self) -> PhysicalPosition<i32> {
         let extents = self.shared_state_lock().frame_extents.clone();
         if let Some(extents) = extents {
             extents.surface_position().into()
         } else {
-            self.update_cached_frame_extents().expect("Failed to get frame extents");
+            if self
+                .update_cached_frame_extents()
+                .expect_unless_destroyed(self.xwindow, "Failed to get frame extents")
+                .is_none()
+            {
+                return self.shared_state_lock().last_known_surface_position().into();
+            }
             self.surface_position()
         }
     }
@@ -1844,7 +1914,14 @@ impl UnownedWindow {
     }
 
     pub(crate) fn set_position_physical(&self, x: i32, y: i32) {
-        self.set_position_inner(x, y).expect_then_ignore_error("Failed to call `XMoveWindow`");
+        // A window another client destroyed, found gone by the frame-extents read, stops there:
+        // its `DestroyNotify` follows.
+        if let Some(cookie) = self
+            .set_position_inner(x, y)
+            .expect_unless_destroyed(self.xwindow, "Failed to call `XMoveWindow`")
+        {
+            cookie.ignore_error();
+        }
     }
 
     #[inline]
@@ -1857,20 +1934,39 @@ impl UnownedWindow {
         self.xconn.get_geometry(self.xwindow).map(|geo| (geo.width.into(), geo.height.into()))
     }
 
+    /// The window's surface size, read from the server. For a window another client destroyed,
+    /// the last known one ([`SharedState::last_known_surface_size`]): the window's `DestroyNotify`
+    /// follows.
     #[inline]
     pub fn surface_size(&self) -> PhysicalSize<u32> {
-        self.surface_size_physical().expect("Failed to get window geometry").into()
+        self.surface_size_physical()
+            .expect_unless_destroyed(self.xwindow, "Failed to get window geometry")
+            .unwrap_or_else(|| self.shared_state_lock().last_known_surface_size(self.creation_size))
+            .into()
     }
 
+    /// The window's outer size, read from the server. For a window another client destroyed, the
+    /// last known one ([`SharedState::last_known_outer_size`]): the window's `DestroyNotify`
+    /// follows.
     #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let extents = self.shared_state_lock().frame_extents.clone();
         if let Some(extents) = extents {
-            let (width, height) =
-                self.surface_size_physical().expect("Failed to get window geometry");
+            let Some((width, height)) = self
+                .surface_size_physical()
+                .expect_unless_destroyed(self.xwindow, "Failed to get window geometry")
+            else {
+                return self.shared_state_lock().last_known_outer_size(self.creation_size).into();
+            };
             extents.surface_size_to_outer(width, height).into()
         } else {
-            self.update_cached_frame_extents().expect("Failed to get frame extents");
+            if self
+                .update_cached_frame_extents()
+                .expect_unless_destroyed(self.xwindow, "Failed to get frame extents")
+                .is_none()
+            {
+                return self.shared_state_lock().last_known_outer_size(self.creation_size).into();
+            }
             self.outer_size()
         }
     }
@@ -1906,15 +2002,17 @@ impl UnownedWindow {
     pub fn request_surface_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let scale_factor = self.scale_factor();
         let size = size.to_physical::<u32>(scale_factor).into();
+        // A window another client destroyed stops at the read that finds it gone: its
+        // `DestroyNotify` follows.
         if !self.shared_state_lock().is_resizable {
             self.update_normal_hints(|normal_hints| {
                 normal_hints.min_size = Some(size);
                 normal_hints.max_size = Some(size);
             })
-            .expect("Failed to call `XSetWMNormalHints`");
+            .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`")?;
         }
         self.request_surface_size_physical(size.0 as u32, size.1 as u32)
-            .expect("Failed to get window geometry");
+            .expect_unless_destroyed(self.xwindow, "Failed to get window geometry");
 
         None
     }
@@ -1946,7 +2044,7 @@ impl UnownedWindow {
             normal_hints.min_size =
                 dimensions.map(|(w, h)| (cast_dimension_to_hint(w), cast_dimension_to_hint(h)))
         })
-        .expect("Failed to call `XSetWMNormalHints`");
+        .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`");
     }
 
     #[inline]
@@ -1962,7 +2060,7 @@ impl UnownedWindow {
             normal_hints.max_size =
                 dimensions.map(|(w, h)| (cast_dimension_to_hint(w), cast_dimension_to_hint(h)))
         })
-        .expect("Failed to call `XSetWMNormalHints`");
+        .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`");
     }
 
     #[inline]
@@ -1993,7 +2091,7 @@ impl UnownedWindow {
         let physical_increments =
             increments.map(|increments| cast_size_to_hint(increments, self.scale_factor()));
         self.update_normal_hints(|hints| hints.size_increment = physical_increments)
-            .expect("Failed to call `XSetWMNormalHints`");
+            .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`");
     }
 
     /// Scale the window's size hints, and its size `width` by `height`, from `old_scale_factor` to
@@ -2042,13 +2140,27 @@ impl UnownedWindow {
             let shared_state_lock = self.shared_state_lock();
             (shared_state_lock.min_surface_size, shared_state_lock.max_surface_size)
         } else {
-            let window_size = Some(Size::from(self.surface_size()));
+            // A window another client destroyed stops at the read that finds it gone: its
+            // `DestroyNotify` follows.
+            let Some(window_size) = self
+                .surface_size_physical()
+                .expect_unless_destroyed(self.xwindow, "Failed to get window geometry")
+            else {
+                return;
+            };
+            let window_size = Some(Size::from(PhysicalSize::<u32>::from(window_size)));
             (window_size, window_size)
         };
         self.shared_state_lock().is_resizable = resizable;
 
-        self.set_maximizable_inner(resizable)
-            .expect_then_ignore_error("Failed to call `XSetWMNormalHints`");
+        // The Motif hints read stops it the same way; any other error reads as empty hints.
+        let Some(cookie) = self
+            .set_maximizable_inner(resizable)
+            .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`")
+        else {
+            return;
+        };
+        cookie.ignore_error();
 
         let scale_factor = self.scale_factor();
         let min_surface_size = min_size.map(|size| cast_size_to_hint(size, scale_factor));
@@ -2057,7 +2169,7 @@ impl UnownedWindow {
             normal_hints.min_size = min_surface_size;
             normal_hints.max_size = max_surface_size;
         })
-        .expect("Failed to call `XSetWMNormalHints`");
+        .expect_unless_destroyed(self.xwindow, "Failed to call `XSetWMNormalHints`");
     }
 
     #[inline]
@@ -2262,7 +2374,18 @@ impl UnownedWindow {
         // If the input shape is empty, the window is completely click‑through.
         // Here, we implement hit test by mapping `hittest = true` to "restore a full input shape"
         // and `hittest = false` to "clear the input shape" (empty list of rectangles).
-        self.set_input_shape(hittest.then(|| self.surface_size()))
+        //
+        // A window another client destroyed stops at the read of its size, with the server's
+        // error: its `DestroyNotify` follows.
+        let size = if hittest {
+            let size = self
+                .surface_size_physical()
+                .expect_or_os_error_if_destroyed(self.xwindow, "Failed to get window geometry")?;
+            Some(size.into())
+        } else {
+            None
+        };
+        self.set_input_shape(size)
     }
 
     /// Set the window's input shape: the full shape of a window of `size`, or the empty shape,
@@ -2331,8 +2454,10 @@ impl UnownedWindow {
             .query_pointer(self.xwindow, util::VIRTUAL_CORE_POINTER)
             .map_err(|err| os_error!(err))?;
 
-        let window_position =
-            self.inner_position_physical().expect("Failed to translate window coordinates");
+        let window_position = self.inner_position_physical().expect_or_os_error_if_destroyed(
+            self.xwindow,
+            "Failed to translate window coordinates",
+        )?;
 
         let atoms = self.xconn.atoms();
         let message = atoms[_NET_WM_MOVERESIZE];

@@ -120,13 +120,19 @@ impl Default for MotifHints {
 }
 
 impl XConnection {
-    pub fn get_motif_hints(&self, window: xproto::Window) -> MotifHints {
+    /// The Motif hints set on `window`, empty where none can be read. Fails only where `window` is
+    /// gone ([`X11Error::names_destroyed_window`]).
+    pub fn get_motif_hints(&self, window: xproto::Window) -> Result<MotifHints, X11Error> {
         let atoms = self.atoms();
         let motif_hints = atoms[_MOTIF_WM_HINTS];
 
         let mut hints = MotifHints::new();
 
-        if let Ok(props) = self.get_property::<u32>(window, motif_hints, motif_hints) {
+        let props = match self.get_property::<u32>(window, motif_hints, motif_hints) {
+            Err(err) if err.names_destroyed_window(window) => return Err(err.into()),
+            props => props.ok(),
+        };
+        if let Some(props) = props {
             hints.hints.flags = props.first().cloned().unwrap_or(0);
             hints.hints.functions = props.get(1).cloned().unwrap_or(0);
             hints.hints.decorations = props.get(2).cloned().unwrap_or(0);
@@ -134,7 +140,7 @@ impl XConnection {
             hints.hints.status = props.get(4).cloned().unwrap_or(0);
         }
 
-        hints
+        Ok(hints)
     }
 
     #[allow(clippy::unnecessary_cast)]

@@ -111,3 +111,43 @@ fn any_other_error_panics_as_expect_does() {
     let frame_gone: Result<u32, X11Error> = Err(X11Error::X11(bad_window(15, "QueryTree", FRAME)));
     frame_gone.expect_unless_destroyed(WINDOW, "Failed to get frame extents");
 }
+
+#[test]
+#[should_panic(expected = "Failed to get window geometry")]
+fn a_lost_connection_panics_as_expect_does() {
+    let lost: Result<u32, X11Error> = Err(X11Error::Connection(ConnectionError::UnknownError));
+    lost.expect_unless_destroyed(WINDOW, "Failed to get window geometry");
+}
+
+#[test]
+fn a_request_returns_the_server_s_error_where_the_window_is_gone() {
+    let read: Result<u32, X11Error> = Ok(5);
+    assert!(matches!(read.expect_or_os_error_if_destroyed(WINDOW, "Failed"), Ok(5)));
+
+    let gone: Result<u32, X11Error> =
+        Err(X11Error::X11(bad_window(40, "TranslateCoordinates", WINDOW)));
+    let line = line!() + 1;
+    let result = gone.expect_or_os_error_if_destroyed(WINDOW, "Failed");
+    let Err(RequestError::Os(error)) = result else {
+        panic!("the request did not return the server's error");
+    };
+    // The server's error, at the request's call site, as `os_error!` there would record it.
+    let source = std::error::Error::source(&error).unwrap().downcast_ref::<X11Error>().unwrap();
+    assert!(source.names_destroyed_window(WINDOW));
+    assert!(error.to_string().starts_with(&format!("os error at {}:{line}: ", file!())), "{error}");
+}
+
+#[test]
+#[should_panic(expected = "Failed to translate window coordinates")]
+fn a_request_panics_for_an_error_naming_another_window() {
+    let frame_gone: Result<u32, X11Error> = Err(X11Error::X11(bad_window(15, "QueryTree", FRAME)));
+    let _ = frame_gone
+        .expect_or_os_error_if_destroyed(WINDOW, "Failed to translate window coordinates");
+}
+
+#[test]
+#[should_panic(expected = "Failed to get window geometry")]
+fn a_request_panics_for_a_lost_connection() {
+    let lost: Result<u32, X11Error> = Err(X11Error::Connection(ConnectionError::UnknownError));
+    let _ = lost.expect_or_os_error_if_destroyed(WINDOW, "Failed to get window geometry");
+}

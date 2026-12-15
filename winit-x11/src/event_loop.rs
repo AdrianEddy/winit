@@ -21,8 +21,8 @@ use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor as CoreCustomCursor, CustomCursorSource};
 use winit_core::data_transfer::{DataTransfer, DataTransferId, DataTransferSend, TransferType};
 use winit_core::error::{
-    CreateWindowError, CustomCursorError, EventLoopError, FetchError, NotSupportedError,
-    TransferError, UnknownTransfer,
+    CreateWindowError, CustomCursorError, EventLoopError, FetchError, NotSupportedError, OsError,
+    RequestError, TransferError, UnknownTransfer,
 };
 use winit_core::event::{DeviceId, StartCause, WindowEvent};
 use winit_core::event_loop::primary_selection::PrimarySelectionExt;
@@ -1282,6 +1282,15 @@ pub(crate) trait WindowResultExt<T> {
     /// The value, or `None` where `window` is gone ([`X11Error::names_destroyed_window`]): its
     /// `DestroyNotify` follows. Any other error panics with `msg`, as [`Result::expect`] does.
     fn expect_unless_destroyed(self, window: xproto::Window, msg: &str) -> Option<T>;
+
+    /// The value, or where `window` is gone ([`X11Error::names_destroyed_window`]), the server's
+    /// error as [`RequestError::Os`], for a method that returns its failure to the application.
+    /// Any other error panics with `msg`, as [`Result::expect`] does.
+    fn expect_or_os_error_if_destroyed(
+        self,
+        window: xproto::Window,
+        msg: &str,
+    ) -> Result<T, RequestError>;
 }
 
 impl<T> WindowResultExt<T> for Result<T, X11Error> {
@@ -1290,6 +1299,22 @@ impl<T> WindowResultExt<T> for Result<T, X11Error> {
         match self {
             Err(err) if err.names_destroyed_window(window) => None,
             result => Some(result.expect(msg)),
+        }
+    }
+
+    #[track_caller]
+    fn expect_or_os_error_if_destroyed(
+        self,
+        window: xproto::Window,
+        msg: &str,
+    ) -> Result<T, RequestError> {
+        match self {
+            Err(err) if err.names_destroyed_window(window) => {
+                // The caller's location, where `os_error!` would take it.
+                let caller = std::panic::Location::caller();
+                Err(OsError::new(caller.line(), caller.file(), err).into())
+            },
+            result => Ok(result.expect(msg)),
         }
     }
 }
