@@ -111,3 +111,10 @@ fn any_other_error_panics_as_expect_does() {
     let frame_gone: Result<u32, X11Error> = Err(X11Error::X11(bad_window(15, "QueryTree", FRAME)));
     frame_gone.expect_unless_destroyed(WINDOW, "Failed to get frame extents");
 }
+
+#[test]
+#[should_panic(expected = "Failed to get window geometry")]
+fn a_lost_connection_panics_as_expect_does() {
+    let lost: Result<u32, X11Error> = Err(X11Error::Connection(ConnectionError::UnknownError));
+    lost.expect_unless_destroyed(WINDOW, "Failed to get window geometry");
+}
