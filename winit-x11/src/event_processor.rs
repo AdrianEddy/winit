@@ -1129,11 +1129,11 @@ impl EventProcessor {
     }
 
     fn expose(&self, xev: &XExposeEvent) {
-        // Multiple Expose events may be received for subareas of a window.
-        // We issue `RedrawRequested` only for the last event of such a series.
-        if xev.count == 0 {
-            let window = xev.window as xproto::Window;
+        if let Some(window) = exposed_window(xev) {
             let window_id = mkwid(window);
+            // Marked before the redraw is queued, for the application to take at the
+            // `RedrawRequested` that the redraw gives, or is merged into.
+            self.with_window(window, |window| window.mark_exposed());
             self.target.redraw_sender.send(window_id);
         }
     }
@@ -2139,5 +2139,17 @@ fn widen_sequence(serial: u64, serial_bits: u32, reference: u64) -> u64 {
     reference.checked_add_signed(offset).unwrap_or(serial)
 }
 
+/// The window that an `Expose` event marks exposed and asks a redraw for: the window it names,
+/// when it ends its series.
+///
+/// Multiple Expose events may be received for subareas of a window: "If count is zero, then no
+/// more Expose events for this window follow" (X Window System Protocol, `Expose`).
+fn exposed_window(xev: &XExposeEvent) -> Option<xproto::Window> {
+    (xev.count == 0).then_some(xev.window as xproto::Window)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod exposed_window_tests;

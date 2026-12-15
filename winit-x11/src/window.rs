@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::os::raw::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
@@ -480,6 +481,28 @@ impl SharedState {
 #[cfg(test)]
 mod destroyed_window_geometry_tests;
 
+/// Whether the X server has exposed a window since the application last took the flag
+/// ([`UnownedWindow::take_exposed`]): set when an `Expose` series about the window ends, cleared
+/// by the take alone.
+///
+/// An atomic, not a field of [`SharedState`]: it is read and written alone, by the event loop's
+/// thread and by any thread the application takes it on, so it needs no lock. `Relaxed` is
+/// enough: it publishes no other data, a take made after the `Expose` was handled sees the flag,
+/// and the take's `swap` reads and clears it in one step, so a series that ends meanwhile is
+/// neither read twice nor lost.
+#[derive(Debug, Default)]
+pub(crate) struct ExposedFlag(AtomicBool);
+
+impl ExposedFlag {
+    pub(crate) fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+}
+
 unsafe impl Send for UnownedWindow {}
 unsafe impl Sync for UnownedWindow {}
 
@@ -506,6 +529,7 @@ pub struct UnownedWindow {
     cursor_visible: Mutex<bool>,
     ime_sender: Mutex<ImeSender>,
     pub shared_state: Mutex<SharedState>,
+    exposed: ExposedFlag,
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<ActivationItem>,
 }
@@ -749,6 +773,7 @@ impl UnownedWindow {
             cursor_visible: Mutex::new(true),
             ime_sender: Mutex::new(event_loop.ime_sender.clone()),
             shared_state: SharedState::new(guessed_monitor, &window_attrs),
+            exposed: ExposedFlag::default(),
             redraw_sender: event_loop.redraw_sender.clone(),
             activation_sender: event_loop.activation_sender.clone(),
         };
@@ -2666,6 +2691,16 @@ impl UnownedWindow {
     #[inline]
     pub fn request_redraw(&self) {
         self.redraw_sender.send(WindowId::from_raw(self.xwindow as _));
+    }
+
+    // Called by EventProcessor when an `Expose` series about the window ends
+    pub(crate) fn mark_exposed(&self) {
+        self.exposed.set();
+    }
+
+    #[inline]
+    pub fn take_exposed(&self) -> bool {
+        self.exposed.take()
     }
 
     #[inline]

@@ -146,9 +146,40 @@ pub trait EventLoopBuilderExtX11 {
 /// Additional methods on [`Window`] that are specific to X11.
 ///
 /// [`Window`]: crate::window::Window
-pub trait WindowExtX11 {}
+pub trait WindowExtX11 {
+    /// Takes the window's exposed flag: whether the X server has exposed the window since the last
+    /// call.
+    ///
+    /// The server sends `Expose` events about a window "when no valid contents are available for
+    /// regions of a window" (X Window System Protocol, `Expose`): for example, when parts of it
+    /// that another window covered are uncovered, and neither a compositing manager nor the
+    /// server's backing store kept their contents. winit answers the last `Expose` of a series
+    /// with a [`WindowEvent::RedrawRequested`], which it merges with the redraws the application
+    /// asked for ([`Window::request_redraw`]), so the event alone does not tell them apart. The
+    /// flag is set when an `Expose` series ends: the window's contents on screen are lost, wholly
+    /// or in part, and the application has to draw all of the window, or present its last image
+    /// again, even where nothing changed since its last frame.
+    ///
+    /// Call it at each `RedrawRequested` of the window, on the thread that runs the event loop, and
+    /// nowhere else. winit sets the flag before it queues the redraw, so the call at the
+    /// `RedrawRequested` that an `Expose` gave, or was merged into, answers `true`. Only this
+    /// method clears the flag, so it has one reader: a call made at any other time, or on another
+    /// thread, takes the flag away from the `RedrawRequested` it was set for, where the call then
+    /// answers `false` although the window was exposed. It does not tell which parts were exposed.
+    ///
+    /// `false` for a window that is not an X11 window.
+    ///
+    /// [`WindowEvent::RedrawRequested`]: winit_core::event::WindowEvent::RedrawRequested
+    /// [`Window::request_redraw`]: winit_core::window::Window::request_redraw
+    fn take_exposed(&self) -> bool;
+}
 
-impl WindowExtX11 for dyn CoreWindow {}
+impl WindowExtX11 for dyn CoreWindow + '_ {
+    #[inline]
+    fn take_exposed(&self) -> bool {
+        self.cast_ref::<Window>().is_some_and(|window| window.take_exposed())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApplicationName {
