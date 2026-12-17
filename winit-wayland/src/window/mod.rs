@@ -37,6 +37,8 @@ pub(crate) mod handles;
 pub use handles::Handles;
 use handles::WindowRequests;
 pub(crate) mod common;
+#[cfg(feature = "sctk-adwaita")]
+pub(crate) mod csd_settings;
 
 /// The Wayland window.
 #[derive(Debug)]
@@ -302,7 +304,7 @@ impl Window {
         let _ = window_state.set_blur(attributes.blur);
 
         // Set the decorations hint.
-        window_state.set_decorate(attributes.decorations);
+        let _ = window_state.set_decorate(attributes.decorations);
 
         // Set the window title.
         window_state.set_title(attributes.title);

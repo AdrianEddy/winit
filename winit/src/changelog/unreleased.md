@@ -64,6 +64,9 @@ changelog entry.
 - Add `HistoricalMoveEvent`, reported in `WindowEvent::PointerMoved::history`.
 - On Web, add `WaitUntilStrategy::Timeout`, which waits with `setTimeout()` even where the
   Prioritized Task Scheduling API is available.
+- On Wayland, add `ActiveEventLoopExtWayland::reload_decoration_settings` and
+  `ActiveEventLoopExtWayland::set_decoration_settings_refresh`, for when the desktop settings that
+  client-side decorations are drawn with are read again.
 - On Android, report mice, touchpads and pens: hovering, buttons, the wheel, and a pen's pressure,
   tilt and side buttons.
 
@@ -81,6 +84,12 @@ changelog entry.
   other platforms.
 - On Web, coalesced pointer samples from `getCoalescedEvents()` are now reported in
   `WindowEvent::PointerMoved::history`, instead of as separate `WindowEvent::PointerMoved` events.
+- On Wayland, the desktop settings that client-side decorations are drawn with (color scheme, title
+  bar font, button layout) are read on a thread of their own and shared by every window, instead of
+  by helper processes on the event loop's thread for every window's frame. The first window with such
+  decorations waits for them for at most 100 ms. `Window::set_theme(None)` on a window that follows
+  the desktop already no longer reads the color scheme again;
+  `ActiveEventLoopExtWayland::reload_decoration_settings` does.
 - On Web, `ControlFlow::Poll` and an expired `ControlFlow::WaitUntil` that fall back from the
   Prioritized Task Scheduling API post a message on a `MessageChannel` instead of calling
   `setTimeout(…, 0)`, which browsers clamp to 4 ms when timers are nested.
@@ -99,6 +108,8 @@ changelog entry.
   Such calls are now delivered once the outer handler returns.
 - On Wayland, fix `Window::current_monitor` panicking when another library on the
   same connection, such as an embedded browser, binds `wl_output`s of its own.
+- On Wayland, fix `Window::set_theme` and `Window::set_decorations` called from another thread not
+  redrawing the client-side decorations of a window whose event loop is idle.
 - On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
   client area in the window.
 - On Windows, create a top-level window given a position on the monitor that holds most of it, at
