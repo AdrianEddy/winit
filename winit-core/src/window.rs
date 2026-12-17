@@ -435,8 +435,11 @@ impl WindowAttributes {
     ///
     /// ## Platform-specific
     ///
-    /// - **Wayland:** This controls only CSD. When using `None` it'll try to use dbus to get the
-    ///   system preference. When explicit theme is used, this will avoid dbus all together.
+    /// - **Wayland:** This controls only CSD. With `None` the decorations follow the desktop's
+    ///   color scheme, which is read with the rest of the desktop settings the decorations are
+    ///   drawn with, away from the event loop's thread and shared by every window (see
+    ///   `ActiveEventLoopExtWayland::set_decoration_settings_refresh` for when they are read
+    ///   again). An explicit theme's colors are used as given.
     /// - **x11:** Build window with `_GTK_THEME_VARIANT` hint set to `dark` or `light`.
     /// - **iOS / Android / Web / x11 / Orbital:** Ignored.
     #[inline]
@@ -1592,8 +1595,10 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
-    /// - **Wayland:** Sets the theme for the client side decorations. Using `None` will use dbus to
-    ///   get the system preference.
+    /// - **Wayland:** Sets the theme for the client side decorations. With `None` they follow the
+    ///   desktop's color scheme, as read with the desktop settings the decorations are drawn with.
+    ///   `None` again doesn't read it again. An application that hears of the desktop's changes
+    ///   itself calls `ActiveEventLoopExtWayland::reload_decoration_settings` instead.
     /// - **X11:** Sets `_GTK_THEME_VARIANT` hint to `dark` or `light` and if `None` is used, it
     ///   will default to  [`Theme::Dark`].
     /// - **iOS / Android / Web / Orbital:** Unsupported.

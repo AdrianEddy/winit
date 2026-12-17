@@ -11,19 +11,30 @@
 //! Each test target compiles this module and uses a part of it.
 #![allow(dead_code, reason = "each test target uses a part of the compositor")]
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, mem};
 
 use dpi::LogicalSize;
 use rustix::event::{PollFd, PollFlags};
+use rwh_06::HasDisplayHandle;
+use wayland_backend::client::Backend;
+use wayland_client::Connection;
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::{
+    self, ZxdgDecorationManagerV1,
+};
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::{
+    self, ZxdgToplevelDecorationV1,
+};
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
@@ -31,7 +42,7 @@ use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_manager_v1::{
     self, ZxdgOutputManagerV1,
 };
 use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_v1::{self, ZxdgOutputV1};
-use wayland_server::backend::{ClientData, GlobalId};
+use wayland_server::backend::{ClientData, GlobalId, ObjectId};
 use wayland_server::protocol::wl_buffer::{self, WlBuffer};
 use wayland_server::protocol::wl_callback::{self, WlCallback};
 use wayland_server::protocol::wl_compositor::{self, WlCompositor};
@@ -39,6 +50,8 @@ use wayland_server::protocol::wl_output::{self, WlOutput};
 use wayland_server::protocol::wl_region::{self, WlRegion};
 use wayland_server::protocol::wl_shm::{self, WlShm};
 use wayland_server::protocol::wl_shm_pool::{self, WlShmPool};
+use wayland_server::protocol::wl_subcompositor::{self, WlSubcompositor};
+use wayland_server::protocol::wl_subsurface::{self, WlSubsurface};
 use wayland_server::protocol::wl_surface::{self, WlSurface};
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
@@ -48,8 +61,8 @@ use winit_core::application::ApplicationHandler;
 use winit_core::event::WindowEvent;
 use winit_core::event_loop::ActiveEventLoop;
 use winit_core::event_loop::pump_events::PumpStatus;
-use winit_core::window::{Window, WindowAttributes, WindowId, WindowState};
-use winit_wayland::{ActiveEventLoopExtWayland, EventLoop};
+use winit_core::window::{Theme, Window, WindowAttributes, WindowId, WindowState};
+use winit_wayland::{ActiveEventLoopExtWayland, DecorationSettingsRefresh, EventLoop};
 
 /// Set in the process that runs a test's body (`scripted`).
 const IN_CHILD: &str = "WINIT_SCRIPTED_COMPOSITOR";
@@ -67,6 +80,11 @@ pub struct Globals {
     /// The version of `zxdg_output_manager_v1`, which decides whether an output's description ends
     /// with `zxdg_output_v1.done` (below 3) or `wl_output.done`. `None`: it is not advertised.
     pub xdg_output: Option<u32>,
+    /// Whether it advertises `wl_subcompositor`, which client-side decorations need.
+    pub subcompositor: bool,
+    /// Whether it advertises `zxdg_decoration_manager_v1`, and decorates every window itself that
+    /// doesn't ask for client-side decorations.
+    pub decorates: bool,
 }
 
 /// An output, 1920 × 1080 pixels.
@@ -85,6 +103,30 @@ pub struct OutputSpec {
 /// an event loop can be created once in a process, and it finds its compositor through the
 /// environment. `test` is the name of the calling test.
 pub fn scripted(test: &str, globals: Globals, body: impl FnOnce(Session)) {
+    scripted_with(test, globals, Setup::default(), body)
+}
+
+/// What a test sets up besides the compositor: its process's environment and its application.
+#[derive(Clone, Debug, Default)]
+pub struct Setup {
+    /// Variables set in the process that runs the test's body.
+    pub env: Vec<(String, String)>,
+    pub app: AppConfig,
+}
+
+/// How the application makes its windows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AppConfig {
+    /// The decoration settings' refresh mode, set before the first window.
+    pub refresh: Option<DecorationSettingsRefresh>,
+    /// The theme every window is made with.
+    pub theme: Option<Theme>,
+    /// Whether every window is made without decorations.
+    pub undecorated: bool,
+}
+
+/// [`scripted`], with `setup`.
+pub fn scripted_with(test: &str, globals: Globals, setup: Setup, body: impl FnOnce(Session)) {
     if env::var_os(IN_CHILD).is_some() {
         thread::spawn(|| {
             thread::sleep(LIMIT);
@@ -94,7 +136,7 @@ pub fn scripted(test: &str, globals: Globals, body: impl FnOnce(Session)) {
         let socket = env::var_os("WAYLAND_DISPLAY").expect("the parent process names the socket");
         let socket = PathBuf::from(socket);
         let ran = socket.with_file_name(RAN);
-        body(Session::start(socket, globals));
+        body(Session::start(socket, globals, setup.app));
         fs::write(ran, []).expect("the test reports that it ran");
         return;
     }
@@ -103,7 +145,7 @@ pub fn scripted(test: &str, globals: Globals, body: impl FnOnce(Session)) {
     let child = CHILDREN.fetch_add(1, Ordering::Relaxed);
     let directory = env::temp_dir().join(format!("winit-scripted-{}-{child}", process::id()));
     fs::create_dir(&directory).expect("a directory for the socket");
-    let output = run_child(test, &directory);
+    let output = run_child(test, &directory, &setup.env);
     let ran = directory.join(RAN).exists();
     fs::remove_dir_all(&directory).expect("the socket's directory is removed");
     let (stdout, stderr) =
@@ -115,9 +157,10 @@ pub fn scripted(test: &str, globals: Globals, body: impl FnOnce(Session)) {
     );
 }
 
-fn run_child(test: &str, directory: &Path) -> process::Output {
+fn run_child(test: &str, directory: &Path, vars: &[(String, String)]) -> process::Output {
     Command::new(env::current_exe().expect("the test's executable"))
         .args([test, "--exact", "--nocapture"])
+        .envs(vars.iter().map(|(key, value)| (key, value)))
         .env(IN_CHILD, "1")
         .env("WAYLAND_DISPLAY", directory.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
@@ -135,10 +178,11 @@ pub struct Session {
 }
 
 impl Session {
-    fn start(socket: PathBuf, globals: Globals) -> Self {
+    fn start(socket: PathBuf, globals: Globals, config: AppConfig) -> Self {
         let compositor = Compositor::start(socket, globals);
         let event_loop = EventLoop::new().expect("an event loop on the scripted compositor");
-        let mut session = Self { app: App::default(), event_loop, compositor };
+        let app = App { config, ..App::default() };
+        let mut session = Self { app, event_loop, compositor };
         session.script(|_| {});
         assert!(session.app.window.is_some(), "the first turn creates the window");
         session
@@ -146,6 +190,87 @@ impl Session {
 
     pub fn window(&self) -> &dyn Window {
         self.app.window.as_deref().expect("the session's window")
+    }
+
+    /// The session's first window, to use on another thread.
+    pub fn shared_window(&self) -> Arc<dyn Window> {
+        Arc::clone(self.app.window.as_ref().expect("the session's window"))
+    }
+
+    /// How often the application was told to draw.
+    pub fn redraws(&self) -> usize {
+        self.app.redraws
+    }
+
+    /// How long making each window took, the session's first window first.
+    pub fn creation_times(&self) -> &[Duration] {
+        &self.app.creation_times
+    }
+
+    /// Make another window, in the next turn, and return how long making it took. Turns follow
+    /// until the window's first frame is drawn: the window is made after the turn's frames are
+    /// refreshed, and nothing the compositor sends here starts another turn.
+    pub fn create_window(&mut self) -> Duration {
+        self.app.pending.push(Pending::CreateWindow);
+        self.script(|_| {});
+        self.settle();
+        *self.app.creation_times.last().expect("the window was made")
+    }
+
+    /// Ask the event loop to read the decoration settings again, in the next turn.
+    pub fn reload_decoration_settings(&mut self) {
+        self.app.pending.push(Pending::Reload);
+        self.turn();
+    }
+
+    /// Run turns that do not wait for a while, so that what the client's other threads finished
+    /// is dispatched.
+    pub fn settle(&mut self) {
+        for _ in 0..20 {
+            self.turn();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Run `query` on the compositor, after every request the client has flushed.
+    pub fn query<R: Send + 'static>(
+        &self,
+        query: impl FnOnce(&mut Server) -> R + Send + 'static,
+    ) -> R {
+        self.compositor.run(query)
+    }
+
+    /// Run the client's turns, each waiting without a timeout for something to happen, until
+    /// `done` holds on the compositor. Only what the client does by itself can end a turn: nothing
+    /// pings it or pumps it on a timer.
+    pub fn wait_for(
+        &mut self,
+        what: &str,
+        done: impl Fn(&mut Server) -> bool + Clone + Send + 'static,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.compositor.run(done.clone()) {
+            assert!(Instant::now() < deadline, "waited for {what}");
+            let status = self.event_loop.pump_app_events(None, &mut self.app);
+            assert_eq!(status, PumpStatus::Continue, "the client lost its compositor");
+            // An iteration's requests are flushed when the next one starts, before it waits: a
+            // turn that does not wait sends them, as the client's next wait would. That turn can
+            // draw as well, and nothing may come after it that would end the next wait.
+            self.turn();
+            self.flush();
+        }
+    }
+
+    /// Send the client's requests, as its next wait would.
+    fn flush(&self) {
+        let display = self.event_loop.window_target().rwh_06_handle().display_handle();
+        let rwh_06::RawDisplayHandle::Wayland(display) = display.expect("a display").as_raw()
+        else {
+            unreachable!("a Wayland event loop");
+        };
+        // SAFETY: the event loop keeps its connection open, and it is alive.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        Connection::from_backend(backend).flush().expect("the client's requests are sent");
     }
 
     /// Run `script` on the compositor and flush its events at once, then run the client's turns
@@ -165,6 +290,14 @@ impl Session {
         // either way.
         self.turn();
         mem::take(&mut self.app.log)
+    }
+
+    /// Whether a turn that may wait for `time` does so: nothing wakes the client.
+    pub fn idles(&mut self, time: Duration) -> bool {
+        let start = Instant::now();
+        let status = self.event_loop.pump_app_events(Some(time), &mut self.app);
+        assert_eq!(status, PumpStatus::Continue, "the client lost its compositor");
+        start.elapsed() >= time
     }
 
     /// A turn that does not wait: it reads what the compositor flushed.
@@ -226,15 +359,42 @@ pub fn last(log: &[Entry]) -> &Reading {
 
 #[derive(Default)]
 struct App {
-    window: Option<Box<dyn Window>>,
+    config: AppConfig,
+    window: Option<Arc<dyn Window>>,
+    /// The windows made after the first.
+    more_windows: Vec<Arc<dyn Window>>,
+    creation_times: Vec<Duration>,
+    pending: Vec<Pending>,
     log: Vec<Entry>,
+    redraws: usize,
+}
+
+/// What the application does at the end of its next turn.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    CreateWindow,
+    Reload,
+}
+
+impl App {
+    fn create_window(&mut self, event_loop: &dyn ActiveEventLoop) -> Arc<dyn Window> {
+        let attributes = WindowAttributes::default()
+            .with_surface_size(LogicalSize::new(400.0, 300.0))
+            .with_theme(self.config.theme)
+            .with_decorations(!self.config.undecorated);
+        let start = Instant::now();
+        let window = event_loop.create_window(attributes).expect("a window");
+        self.creation_times.push(start.elapsed());
+        Arc::from(window)
+    }
 }
 
 impl ApplicationHandler for App {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-        let attributes =
-            WindowAttributes::default().with_surface_size(LogicalSize::new(400.0, 300.0));
-        self.window = Some(event_loop.create_window(attributes).expect("a window"));
+        if let Some(refresh) = self.config.refresh {
+            event_loop.set_decoration_settings_refresh(refresh);
+        }
+        self.window = Some(self.create_window(event_loop));
     }
 
     fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -243,11 +403,21 @@ impl ApplicationHandler for App {
                 self.log.push(Entry::Scale(scale_factor))
             },
             WindowEvent::StateChanged(state) => self.log.push(Entry::State(state)),
+            WindowEvent::RedrawRequested => self.redraws += 1,
             _ => {},
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        for pending in mem::take(&mut self.pending) {
+            match pending {
+                Pending::CreateWindow => {
+                    let window = self.create_window(event_loop);
+                    self.more_windows.push(window);
+                },
+                Pending::Reload => event_loop.reload_decoration_settings(),
+            }
+        }
         let window = self.window.as_deref().expect("the window is created first");
         self.log.push(Entry::Turn(Reading {
             monitors_generation: event_loop.monitors_generation().expect("a Wayland event loop"),
@@ -367,6 +537,83 @@ pub struct Server {
     toplevels: Vec<Toplevel>,
     serial: u32,
     pongs: Vec<u32>,
+    /// Each subsurface's parent surface.
+    parents: HashMap<ObjectId, ObjectId>,
+    /// The buffer each surface has attached since its last commit.
+    attached: HashMap<ObjectId, BufferInfo>,
+    /// Every commit of a subsurface with a buffer, in order.
+    pub commits: Vec<Commit>,
+}
+
+/// A subsurface's commit of a buffer.
+#[derive(Clone, Debug)]
+pub struct Commit {
+    /// The toplevel the subsurface belongs to, in the order the toplevels were made.
+    pub toplevel: Option<usize>,
+    pub width: i32,
+    pub height: i32,
+    /// The pixel at a quarter of the width and half the height, as `[r, g, b, a]`.
+    pub pixel: [u8; 4],
+    /// The pixels at half the height, as `[r, g, b, a]`.
+    pub row: Vec<[u8; 4]>,
+}
+
+impl Commit {
+    /// Whether this is a commit of a frame's header bar, which is as wide as the window and 35
+    /// points high.
+    pub fn is_header(&self) -> bool {
+        self.height == 35 && self.width >= 400
+    }
+
+    /// Whether the header bar is drawn dark (its background's red channel below the middle).
+    pub fn is_dark(&self) -> bool {
+        self.pixel[0] < 128
+    }
+
+    /// Whether anything but the background (the pixel at a quarter of the width) is drawn at half
+    /// the height between `from` and `to`, counted from the left edge: a button's icon.
+    pub fn drawn_between(&self, from: i32, to: i32) -> bool {
+        let [r, g, b, _] = self.pixel;
+        self.row[from as usize..to as usize].iter().any(|&[pr, pg, pb, _]| {
+            pr.abs_diff(r) as u32 + pg.abs_diff(g) as u32 + pb.abs_diff(b) as u32 > 60
+        })
+    }
+}
+
+/// A `wl_shm_pool`: its file and size.
+struct Pool {
+    file: File,
+    size: Mutex<i32>,
+}
+
+/// A `wl_buffer` of a `wl_shm_pool`.
+#[derive(Clone)]
+struct BufferInfo {
+    pool: Arc<Pool>,
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
+impl BufferInfo {
+    /// The pixels of row `y` of an ARGB8888 buffer, as `[r, g, b, a]`.
+    fn row(&self, y: i32) -> Vec<[u8; 4]> {
+        let size = *self.pool.size.lock().unwrap();
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .len(size as usize)
+                .map(&self.pool.file)
+                .expect("the pool maps")
+        };
+        let start = (self.offset + y * self.stride) as usize;
+        map[start..start + self.width as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, a]| [r, g, b, a])
+            .collect()
+    }
 }
 
 struct Output {
@@ -389,6 +636,12 @@ impl Server {
         display.create_global::<Self, WlCompositor, ()>(6, ());
         display.create_global::<Self, WlShm, ()>(1, ());
         display.create_global::<Self, XdgWmBase, ()>(3, ());
+        if globals.subcompositor {
+            display.create_global::<Self, WlSubcompositor, ()>(1, ());
+        }
+        if globals.decorates {
+            display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
+        }
         if let Some(version) = globals.xdg_output {
             display.create_global::<Self, ZxdgOutputManagerV1, ()>(version, ());
         }
@@ -410,7 +663,19 @@ impl Server {
             toplevels: Vec::new(),
             serial: 0,
             pongs: Vec::new(),
+            parents: HashMap::new(),
+            attached: HashMap::new(),
+            commits: Vec::new(),
         }
+    }
+
+    /// The header bar commits of toplevel `index`.
+    pub fn header_commits(&self, index: usize) -> Vec<Commit> {
+        self.commits
+            .iter()
+            .filter(|commit| commit.toplevel == Some(index) && commit.is_header())
+            .cloned()
+            .collect()
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -647,9 +912,35 @@ impl Dispatch<WlSurface, ()> for Server {
             wl_surface::Request::Frame { callback } => {
                 data_init.init(callback, ());
             },
+            wl_surface::Request::Attach { buffer, .. } => {
+                match buffer.and_then(|b| b.data::<BufferInfo>().cloned()) {
+                    Some(info) => {
+                        state.attached.insert(surface.id(), info);
+                    },
+                    None => {
+                        state.attached.remove(&surface.id());
+                    },
+                }
+            },
             // The initial commit of a toplevel is answered with its first configure, which leaves
             // the size to the client.
             wl_surface::Request::Commit => {
+                if let (Some(info), Some(parent)) =
+                    (state.attached.remove(&surface.id()), state.parents.get(&surface.id()))
+                {
+                    let toplevel = state
+                        .toplevels
+                        .iter()
+                        .position(|toplevel| toplevel.surface.id() == *parent);
+                    let row = info.row(info.height / 2);
+                    state.commits.push(Commit {
+                        toplevel,
+                        width: info.width,
+                        height: info.height,
+                        pixel: row[(info.width / 4) as usize],
+                        row,
+                    });
+                }
                 let serial = state.next_serial();
                 let toplevel = state
                     .toplevels
@@ -713,24 +1004,110 @@ impl Dispatch<WlShm, ()> for Server {
         _: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_shm::Request::CreatePool { id, .. } = request {
-            data_init.init(id, ());
+        if let wl_shm::Request::CreatePool { id, fd, size } = request {
+            data_init.init(id, Arc::new(Pool { file: File::from(fd), size: Mutex::new(size) }));
         }
     }
 }
 
-impl Dispatch<WlShmPool, ()> for Server {
+impl Dispatch<WlShmPool, Arc<Pool>> for Server {
     fn request(
         _: &mut Self,
         _: &Client,
         _: &WlShmPool,
         request: wl_shm_pool::Request,
+        pool: &Arc<Pool>,
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, .. } => {
+                let pool = Arc::clone(pool);
+                data_init.init(id, BufferInfo { pool, offset, width, height, stride });
+            },
+            wl_shm_pool::Request::Resize { size } => *pool.size.lock().unwrap() = size,
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, BufferInfo> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlBuffer,
+        _: wl_buffer::Request,
+        _: &BufferInfo,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSubcompositor, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &WlSubcompositor,
+        request: wl_subcompositor::Request,
         (): &(),
         _: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_shm_pool::Request::CreateBuffer { id, .. } = request {
+        if let wl_subcompositor::Request::GetSubsurface { id, surface, parent } = request {
+            state.parents.insert(surface.id(), parent.id());
             data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<ZxdgDecorationManagerV1, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZxdgDecorationManagerV1,
+        request: zxdg_decoration_manager_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_decoration_manager_v1::Request::GetToplevelDecoration { id, toplevel } = request
+        {
+            let decoration = data_init.init(id, toplevel);
+            decoration.configure(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        }
+    }
+}
+
+impl Dispatch<ZxdgToplevelDecorationV1, XdgToplevel> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        decoration: &ZxdgToplevelDecorationV1,
+        request: zxdg_toplevel_decoration_v1::Request,
+        xdg_toplevel: &XdgToplevel,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let mode = match request {
+            zxdg_toplevel_decoration_v1::Request::SetMode { mode } => {
+                mode.into_result().expect("a mode of the protocol")
+            },
+            zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
+            },
+            _ => return,
+        };
+        decoration.configure(mode);
+        // It takes effect with the surface's configure: the first one, or one of its own.
+        let serial = state.next_serial();
+        let configured = state
+            .toplevels
+            .iter()
+            .find(|toplevel| toplevel.configured && toplevel.xdg_toplevel == *xdg_toplevel);
+        if let Some(toplevel) = configured {
+            toplevel.xdg_toplevel.configure(0, 0, Vec::new());
+            toplevel.xdg_surface.configure(serial);
         }
     }
 }
@@ -753,7 +1130,7 @@ macro_rules! silent_globals {
     )*};
 }
 
-silent_globals!(WlCompositor, ZxdgOutputManagerV1);
+silent_globals!(WlCompositor, ZxdgDecorationManagerV1, ZxdgOutputManagerV1, WlSubcompositor);
 
 /// Objects whose requests change nothing a test reads.
 macro_rules! ignored_requests {
@@ -774,7 +1151,7 @@ macro_rules! ignored_requests {
 }
 
 ignored_requests!(
-    WlBuffer: wl_buffer::Request,
+    WlSubsurface: wl_subsurface::Request,
     WlCallback: wl_callback::Request,
     WlRegion: wl_region::Request,
     XdgToplevel: xdg_toplevel::Request,

@@ -130,6 +130,14 @@ pub struct WindowState {
     /// Theme variant.
     theme: Option<Theme>,
 
+    /// The desktop settings the frame is drawn with, shared with the event loop and every window.
+    #[cfg(feature = "sctk-adwaita")]
+    decoration_settings: Option<Arc<super::csd_settings::DecorationSettings>>,
+
+    /// The generation of the decoration settings the frame shows (0: the defaults).
+    #[cfg(feature = "sctk-adwaita")]
+    decoration_generation: u64,
+
     /// The current window title.
     title: String,
 
@@ -318,6 +326,10 @@ impl WindowState {
             initial_max_surface_size: None,
             initial_resize_increments: None,
             theme,
+            #[cfg(feature = "sctk-adwaita")]
+            decoration_settings: winit_state.decoration_settings.clone(),
+            #[cfg(feature = "sctk-adwaita")]
+            decoration_generation: 0,
             title: String::default(),
             transparent: false,
             viewport,
@@ -735,13 +747,73 @@ impl WindowState {
         xdg_toplevel.set_max_size(size.width as _, size.height as _);
     }
 
-    /// Set the CSD theme.
-    pub fn set_theme(&mut self, theme: Option<Theme>) {
-        self.theme = theme;
+    /// Set the CSD theme, returning whether the frame has to be redrawn for it.
+    pub fn set_theme(&mut self, theme: Option<Theme>) -> bool {
+        let previous = std::mem::replace(&mut self.theme, theme);
         #[cfg(feature = "sctk-adwaita")]
-        if let Some(frame) = self.frame.as_mut() {
-            frame.set_config(create_sctk_adwaita_config(theme))
+        if self.frame.is_some() {
+            let newer = self.newer_decoration_reading();
+            let settings = match &newer {
+                Some(reading) => reading.clone(),
+                None => self
+                    .decoration_settings
+                    .as_ref()
+                    .map(|settings| settings.current().1)
+                    .unwrap_or_default(),
+            };
+            if theme.is_none()
+                && previous.is_some()
+                && let Some(settings) = &self.decoration_settings
+            {
+                settings.theme_reset();
+            }
+            let changed = previous != theme || newer.is_some();
+            return self.frame.as_mut().is_some_and(|frame| {
+                frame.set_config(create_sctk_adwaita_config(theme, &settings));
+                if let Some(reading) = &newer {
+                    frame.set_settings(reading);
+                }
+                // The frame may be dirty from before, and a hidden one stays so until it is shown.
+                changed && frame.is_dirty() && !frame.is_hidden()
+            });
         }
+        #[cfg(not(feature = "sctk-adwaita"))]
+        let _ = previous;
+        false
+    }
+
+    /// Give the frame the latest reading of the decoration settings, if it shows an older one.
+    #[cfg(feature = "sctk-adwaita")]
+    pub(crate) fn apply_decoration_settings(&mut self) {
+        if self.frame.is_none() {
+            return;
+        }
+        let Some(reading) = self.newer_decoration_reading() else { return };
+        let theme = self.theme;
+        if let Some(frame) = self.frame.as_mut() {
+            frame.set_settings(&reading);
+            if theme.is_none() {
+                frame.set_config(create_sctk_adwaita_config(None, &reading));
+            }
+        }
+    }
+
+    /// The latest reading of the decoration settings if it is newer than the one the frame shows,
+    /// then recorded as shown. Every update of the frame takes it here, under the window's lock, so
+    /// the frame never goes back to an older reading.
+    #[cfg(feature = "sctk-adwaita")]
+    fn newer_decoration_reading(&mut self) -> Option<sctk_adwaita::DesktopSettings> {
+        let (generation, reading) =
+            self.decoration_settings.as_ref()?.newer_than(self.decoration_generation)?;
+        self.decoration_generation = generation;
+        tracing::debug!(
+            window = ?crate::make_wid(self.window.wl_surface()),
+            generation,
+            settings = ?reading,
+            explicit_theme = ?self.theme,
+            "decoration settings applied"
+        );
+        Some(reading)
     }
 
     /// The current theme for CSD decorations.
@@ -1048,13 +1120,20 @@ fn resize_direction_to_xdg(direction: ResizeDirection) -> XdgResizeEdge {
     }
 }
 
+/// The frame config of a window with `theme`, or for no theme, with the desktop's color scheme in
+/// `settings`.
 #[cfg(feature = "sctk-adwaita")]
-fn create_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
-    let config = match theme {
-        Some(Theme::Light) => sctk_adwaita::FrameConfig::light(),
-        Some(Theme::Dark) => sctk_adwaita::FrameConfig::dark(),
-        None => sctk_adwaita::FrameConfig::auto(),
+fn create_sctk_adwaita_config(
+    theme: Option<Theme>,
+    settings: &sctk_adwaita::DesktopSettings,
+) -> sctk_adwaita::FrameConfig {
+    let dark = match theme {
+        Some(Theme::Light) => false,
+        Some(Theme::Dark) => true,
+        None => settings.prefer_dark(),
     };
+    let config =
+        if dark { sctk_adwaita::FrameConfig::dark() } else { sctk_adwaita::FrameConfig::light() };
     #[cfg(feature = "csd-adwaita-notitlebar")]
     let config = config.hide_titlebar(true);
     config

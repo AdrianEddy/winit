@@ -156,6 +156,15 @@ pub struct WinitState {
     /// The windows destroyed outside of the event loop iteration.
     /// The event loop must still send `WindowEvent::Destroyed` for them.
     pub destroyed_windows_outside_event_loop: Vec<WindowId>,
+
+    /// The desktop settings client-side decorations are drawn with, when the compositor allows
+    /// client-side decorations (it has a subcompositor).
+    #[cfg(feature = "sctk-adwaita")]
+    pub(crate) decoration_settings: Option<Arc<crate::window::csd_settings::DecorationSettings>>,
+
+    /// The timer of the scheduled retry of the decoration settings.
+    #[cfg(feature = "sctk-adwaita")]
+    decoration_retry: Option<sctk::reexports::calloop::RegistrationToken>,
 }
 
 impl WinitState {
@@ -221,6 +230,37 @@ impl WinitState {
         let shm = Shm::bind(globals, queue_handle).map_err(|err| os_error!(err))?;
         let image_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
 
+        // Frames are possible whenever there is a subcompositor. Where the compositor offers no
+        // server-side decorations, a decorated window has one, and the settings are read now, away
+        // from this thread, so that no frame waits for helper processes; else the first frame that
+        // is shown has them read.
+        #[cfg(feature = "sctk-adwaita")]
+        let decoration_settings = match subcompositor_state {
+            Some(_) => {
+                let (sender, receiver) = sctk::reexports::calloop::channel::channel();
+                loop_handle
+                    .insert_source(receiver, |event, _, state: &mut WinitState| {
+                        if let sctk::reexports::calloop::channel::Event::Msg(_) = event {
+                            state.decoration_settings_changed();
+                        }
+                    })
+                    .map_err(|err| os_error!(err.error))?;
+                let sender = Mutex::new(sender);
+                let settings =
+                    crate::window::csd_settings::DecorationSettings::new(Box::new(move |notice| {
+                        sender.lock().unwrap_or_else(|err| err.into_inner()).send(notice).is_ok()
+                    }));
+                let server_side = globals.contents().with_list(|globals| {
+                    globals.iter().any(|global| global.interface == "zxdg_decoration_manager_v1")
+                });
+                if !server_side {
+                    settings.request(crate::window::csd_settings::ReadKind::Full);
+                }
+                Some(settings)
+            },
+            None => None,
+        };
+
         Ok(Self {
             registry_state,
             compositor_state: Arc::new(compositor_state),
@@ -269,7 +309,58 @@ impl WinitState {
             proxy_wake_up: false,
 
             destroyed_windows_outside_event_loop: Vec::new(),
+
+            #[cfg(feature = "sctk-adwaita")]
+            decoration_settings,
+            #[cfg(feature = "sctk-adwaita")]
+            decoration_retry: None,
         })
+    }
+
+    /// A reading of the decoration settings was published, or a read failed: give every window's
+    /// frame the current reading, and schedule the retry of the settings still owed.
+    #[cfg(feature = "sctk-adwaita")]
+    fn decoration_settings_changed(&mut self) {
+        let Some(settings) = self.decoration_settings.clone() else { return };
+        for window in self.windows.get_mut().values() {
+            window.lock().unwrap().apply_decoration_settings();
+        }
+        match settings.schedule_retry() {
+            crate::window::csd_settings::Retry::Arm(pause) => {
+                if let Some(token) = self.decoration_retry.take() {
+                    self.loop_handle.remove(token);
+                }
+                let timer = sctk::reexports::calloop::timer::Timer::from_duration(pause);
+                let inserted =
+                    self.loop_handle.insert_source(timer, |_, _, state: &mut WinitState| {
+                        state.decoration_retry = None;
+                        if let Some(settings) = &state.decoration_settings {
+                            settings.retry_due();
+                        }
+                        sctk::reexports::calloop::timer::TimeoutAction::Drop
+                    });
+                match inserted {
+                    Ok(token) => self.decoration_retry = Some(token),
+                    Err(err) => {
+                        // Left to the other triggers: retrying at once could spin on a read that
+                        // keeps failing.
+                        tracing::warn!(
+                            "could not schedule a retry of the decoration settings: {err}"
+                        );
+                        settings.retry_cancelled();
+                    },
+                }
+            },
+            crate::window::csd_settings::Retry::Cancel => {
+                if let Some(token) = self.decoration_retry.take() {
+                    self.loop_handle.remove(token);
+                }
+            },
+            crate::window::csd_settings::Retry::Keep => {},
+        }
+        // The frames redraw in the loop's per-window refresh, which an idle loop runs only for an
+        // iteration that dispatched something.
+        self.dispatched_events = true;
     }
 
     /// Remove all windows when they are requested to close

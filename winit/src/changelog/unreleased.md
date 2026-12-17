@@ -49,6 +49,9 @@ changelog entry.
 - Add `WindowType::Dialog` and `WindowAttributes::with_modal()`, implemented on Wayland, Windows and macOS. On Wayland, a normal window with the same parent is created if the compositor lacks `xdg-dialog-v1`.
 - On Web, add `WaitUntilStrategy::Timeout`, which waits with `setTimeout()` even where the
   Prioritized Task Scheduling API is available.
+- On Wayland, add `ActiveEventLoopExtWayland::reload_decoration_settings` and
+  `ActiveEventLoopExtWayland::set_decoration_settings_refresh`, for when the desktop settings that
+  client-side decorations are drawn with are read again.
 - On Android, report mice, touchpads and pens: hovering, buttons, the wheel, and a pen's pressure,
   tilt and side buttons.
 
@@ -61,6 +64,12 @@ changelog entry.
 - On Wayland, creating a window whose parent is not a Wayland window, not a window created by the
   same event loop, or a popup now fails with `CreateWindowError::InvalidAttribute`. Previously,
   the parent was silently ignored.
+- On Wayland, the desktop settings that client-side decorations are drawn with (color scheme, title
+  bar font, button layout) are read on a thread of their own and shared by every window, instead of
+  by helper processes on the event loop's thread for every window's frame. The first window with such
+  decorations waits for them for at most 100 ms. `Window::set_theme(None)` on a window that follows
+  the desktop already no longer reads the color scheme again;
+  `ActiveEventLoopExtWayland::reload_decoration_settings` does.
 - On Web, `ControlFlow::Poll` and an expired `ControlFlow::WaitUntil` that fall back from the
   Prioritized Task Scheduling API post a message on a `MessageChannel` instead of calling
   `setTimeout(…, 0)`, which browsers clamp to 4 ms when timers are nested.
@@ -78,6 +87,8 @@ changelog entry.
 - On Wayland, fix text not being copied to some application due to missing some mime types.
 - On Wayland, fix `Window::current_monitor` panicking when another library on the
   same connection, such as an embedded browser, binds `wl_output`s of its own.
+- On Wayland, fix `Window::set_theme` and `Window::set_decorations` called from another thread not
+  redrawing the client-side decorations of a window whose event loop is idle.
 - On Windows, fix incorrect detection of the system theme.
 - On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
   client area in the window.

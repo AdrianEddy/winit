@@ -161,7 +161,11 @@ impl WindowCommon {
     /// Only meaningful for a top-level surface.
     #[inline]
     pub(crate) fn set_decorations(&self, decorate: bool) {
-        self.state.lock().unwrap().set_decorate(decorate)
+        let changed = self.state.lock().unwrap().set_decorate(decorate);
+        // As for a theme: the frame is drawn in the event loop's per-window refresh.
+        if changed {
+            self.handles.event_loop_awakener.ping();
+        }
     }
 
     /// Only meaningful for a top-level surface.
@@ -223,7 +227,11 @@ impl WindowCommon {
 
     /// Only meaningful for a top-level surface.
     pub(crate) fn set_theme(&self, theme: Option<Theme>) {
-        self.state.lock().unwrap().set_theme(theme)
+        let redraw = self.state.lock().unwrap().set_theme(theme);
+        // The frame redraws in the event loop's per-window refresh: wake an idle loop for it.
+        if redraw {
+            self.handles.event_loop_awakener.ping();
+        }
     }
 
     /// Only meaningful for a top-level surface.

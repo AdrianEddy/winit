@@ -178,11 +178,13 @@ impl WindowState {
         }
     }
 
-    /// Whether show or hide client side decorations.
+    /// Whether show or hide client side decorations. Returns whether that is a change, which the
+    /// event loop has to send and draw.
     #[inline]
-    pub fn set_decorate(&mut self, decorate: bool) {
-        if decorate == self.decorate && !self.prefer_csd {
-            return;
+    pub fn set_decorate(&mut self, decorate: bool) -> bool {
+        let changed = decorate != self.decorate;
+        if !changed && !self.prefer_csd {
+            return false;
         }
 
         self.decorate = decorate;
@@ -190,7 +192,7 @@ impl WindowState {
         let last_configure = match &self.window {
             WindowType::Window { last_configure, .. }
             | WindowType::Dialog { last_configure, .. } => last_configure,
-            WindowType::Popup { .. } => return, // Popup does not have any decoration
+            WindowType::Popup { .. } => return false, // Popup does not have any decoration
         };
 
         match last_configure.as_ref().map(|configure| configure.decoration_mode) {
@@ -206,9 +208,17 @@ impl WindowState {
         }
 
         if let Some(frame) = self.frame.as_mut() {
+            #[cfg(feature = "sctk-adwaita")]
+            if decorate
+                && frame.is_hidden()
+                && let Some(settings) = &self.decoration_settings
+            {
+                settings.frame_shown();
+            }
             frame.set_hidden(!decorate);
             // Force the resize.
             self.resize(self.size);
         }
+        changed
     }
 }
