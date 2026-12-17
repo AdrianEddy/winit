@@ -22,7 +22,7 @@ const TWO: OutputSpec = OutputSpec { name: "two", x: 0, scale: 2, described: tru
 const LATE: OutputSpec = OutputSpec { name: "late", x: 0, scale: 1, described: false };
 
 const fn globals(outputs: &'static [OutputSpec]) -> Globals {
-    Globals { outputs, xdg_output: None }
+    Globals { outputs, xdg_output: None, subcompositor: false }
 }
 
 /// An enter of a monitor and the leave of it count once each, and move the window's monitor.
@@ -81,7 +81,7 @@ fn an_enter_and_a_leave_before_the_listing_count_nothing() {
 /// Below version 3 an output's description ends with both its `wl_output` and its `xdg_output`
 /// `done`, in either order. The later one lists it, once, and a later description counts nothing.
 fn the_listing_counts_once(name: &str, xdg_first: bool) {
-    let globals = Globals { outputs: &[LATE], xdg_output: Some(2) };
+    let globals = Globals { outputs: &[LATE], xdg_output: Some(2), subcompositor: false };
     scripted(name, globals, move |mut session| {
         let log = session.script(move |server| {
             server.enter(0);

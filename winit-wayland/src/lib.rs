@@ -103,6 +103,48 @@ pub trait ActiveEventLoopExtWayland {
     /// [`ApplicationHandler::about_to_wait`]: winit_core::application::ApplicationHandler::about_to_wait
     /// [`ActiveEventLoop::available_monitors`]: winit_core::event_loop::ActiveEventLoop::available_monitors
     fn window_outputs_generation(&self) -> Option<u64>;
+
+    /// Read again, away from the event loop's thread, the desktop settings that client-side
+    /// decorations are drawn with (the color scheme, the title bar font and the button layout),
+    /// and draw every window's decorations with them once read.
+    ///
+    /// The settings are read when the event loop is created and, depending on
+    /// [`set_decoration_settings_refresh`], when a window is created. An application that follows
+    /// the desktop's changes (the settings portal's `SettingChanged` signal for
+    /// `org.freedesktop.appearance` `color-scheme`, or `org.gnome.desktop.wm.preferences`
+    /// `titlebar-font` or `button-layout`) calls this when they change. Does nothing without
+    /// client-side decorations, or if the [`ActiveEventLoop`] does not use Wayland.
+    ///
+    /// [`set_decoration_settings_refresh`]: Self::set_decoration_settings_refresh
+    fn reload_decoration_settings(&self);
+
+    /// Set when the decoration settings are read again besides at the event loop's creation, on
+    /// [`reload_decoration_settings`], and while a setting could not be read. The default is
+    /// [`DecorationSettingsRefresh::OnWindowCreation`]. Does nothing if the [`ActiveEventLoop`]
+    /// does not use Wayland.
+    ///
+    /// The reads that retry a setting that could not be read (after 0.25, 1, 4, then every 16
+    /// seconds) run on the event loop's timer: an application that waits on the event loop's
+    /// file descriptor itself gets them when it next pumps the event loop.
+    ///
+    /// [`reload_decoration_settings`]: Self::reload_decoration_settings
+    fn set_decoration_settings_refresh(&self, refresh: DecorationSettingsRefresh);
+}
+
+/// When the desktop settings that client-side decorations are drawn with are read again, besides
+/// at the event loop's creation, on [`ActiveEventLoopExtWayland::reload_decoration_settings`], and
+/// while a setting could not be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecorationSettingsRefresh {
+    /// Also whenever a window is created or a window's theme is reset to the system's, so that a
+    /// new window reflects the desktop's current settings: it is drawn at once with the settings
+    /// read last, and with the new ones once they are read.
+    #[default]
+    OnWindowCreation,
+    /// Only when the application asks, for an application that follows the desktop's changes
+    /// itself.
+    OnRequest,
 }
 
 impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
@@ -121,6 +163,27 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
     fn window_outputs_generation(&self) -> Option<u64> {
         let event_loop = self.cast_ref::<ActiveEventLoop>()?;
         Some(event_loop.state.borrow().window_outputs_generation)
+    }
+
+    fn reload_decoration_settings(&self) {
+        #[cfg(feature = "sctk-adwaita")]
+        if let Some(event_loop) = self.cast_ref::<ActiveEventLoop>() {
+            let settings = event_loop.state.borrow().decoration_settings.clone();
+            if let Some(settings) = settings {
+                settings.request(window::csd_settings::ReadKind::Full);
+            }
+        }
+    }
+
+    fn set_decoration_settings_refresh(&self, refresh: DecorationSettingsRefresh) {
+        #[cfg(feature = "sctk-adwaita")]
+        if let Some(event_loop) = self.cast_ref::<ActiveEventLoop>()
+            && let Some(settings) = &event_loop.state.borrow().decoration_settings
+        {
+            settings.set_refresh(refresh);
+        }
+        #[cfg(not(feature = "sctk-adwaita"))]
+        let _ = refresh;
     }
 }
 

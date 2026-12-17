@@ -223,7 +223,11 @@ impl WindowCommon {
 
     /// Only meaningful for a top-level surface.
     pub(crate) fn set_theme(&self, theme: Option<Theme>) {
-        self.state.lock().unwrap().set_theme(theme)
+        let redraw = self.state.lock().unwrap().set_theme(theme);
+        // The frame redraws in the event loop's per-window refresh: wake an idle loop for it.
+        if redraw {
+            self.handles.event_loop_awakener.ping();
+        }
     }
 
     /// Only meaningful for a top-level surface.

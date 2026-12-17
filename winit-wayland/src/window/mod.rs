@@ -37,6 +37,8 @@ pub(crate) mod handles;
 pub use handles::Handles;
 use handles::WindowRequests;
 pub(crate) mod common;
+#[cfg(feature = "sctk-adwaita")]
+pub(crate) mod csd_settings;
 
 /// The Wayland window.
 #[derive(Debug)]

@@ -9,7 +9,7 @@ use winit_core::window::WindowState;
 use crate::compositor::{Globals, OutputSpec, scripted, states};
 
 const ONE: OutputSpec = OutputSpec { name: "one", x: 0, scale: 1, described: true };
-const GLOBALS: Globals = Globals { outputs: &[ONE], xdg_output: None };
+const GLOBALS: Globals = Globals { outputs: &[ONE], xdg_output: None, subcompositor: false };
 
 /// A configure that changes the window's state reports the new state, once, and a configure that
 /// changes only what is not the window's state (its activation) reports nothing.

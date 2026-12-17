@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use dpi::LogicalSize;
 use sctk::reexports::csd_frame::{DecorationsFrame, WindowState as XdgWindowState};
+#[cfg(feature = "sctk-adwaita")]
+use sctk::shell::WaylandSurface;
 use sctk::shell::xdg::popup::{ConfigureKind, PopupConfigure};
 use sctk::shell::xdg::window::{DecorationMode, WindowConfigure};
 use sctk::shm::Shm;
@@ -81,22 +83,51 @@ impl WindowState {
                 && self.frame.is_none()
                 && !self.csd_fails
         }) {
-            match WinitFrame::new(
+            // The frame is made from the decoration settings read already, starting no process.
+            #[cfg(feature = "sctk-adwaita")]
+            let (generation, settings) = self
+                .decoration_settings
+                .as_ref()
+                .map(|settings| settings.for_frame())
+                .unwrap_or_default();
+            #[cfg(feature = "sctk-adwaita")]
+            let frame = WinitFrame::with_settings(
                 &self.window,
                 shm,
-                #[cfg(feature = "sctk-adwaita")]
                 self.compositor.clone(),
                 subcompositor.clone(),
                 self.queue_handle.clone(),
-                #[cfg(feature = "sctk-adwaita")]
-                create_sctk_adwaita_config(self.theme),
-            ) {
+                create_sctk_adwaita_config(self.theme, &settings),
+                &settings,
+            );
+            #[cfg(not(feature = "sctk-adwaita"))]
+            let frame = WinitFrame::new(
+                &self.window,
+                shm,
+                subcompositor.clone(),
+                self.queue_handle.clone(),
+            );
+            match frame {
                 Ok(mut frame) => {
                     frame.set_title(&self.title);
                     frame.set_scaling_factor(self.scale_factor);
                     // Hide the frame if we were asked to not decorate.
                     frame.set_hidden(!self.decorate);
                     self.frame = Some(frame);
+                    #[cfg(feature = "sctk-adwaita")]
+                    {
+                        self.decoration_generation = generation;
+                        tracing::debug!(
+                            window = ?crate::make_wid(self.window.wl_surface()),
+                            generation,
+                            settings = ?settings,
+                            explicit_theme = ?self.theme,
+                            "decoration frame created"
+                        );
+                        if let Some(settings) = &self.decoration_settings {
+                            settings.frame_created();
+                        }
+                    }
                 },
                 Err(err) => {
                     warn!("Failed to create client side decorations frame: {err}");
