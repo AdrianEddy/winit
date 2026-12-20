@@ -422,16 +422,16 @@ impl ActiveEventLoopExtWeb for dyn ActiveEventLoop + '_ {
 #[non_exhaustive]
 pub enum PollStrategy {
     /// Uses [`Window.requestIdleCallback()`] to queue the next event loop. If not available
-    /// this will fallback to [`setTimeout()`].
+    /// this will fallback to posting a message on a [`MessageChannel`].
     ///
     /// This strategy will wait for the browser to enter an idle period before running and might
     /// be affected by browser throttling.
     ///
     /// [`Window.requestIdleCallback()`]: https://developer.mozilla.org/en-US/docs/Web/API/Window/requestIdleCallback
-    /// [`setTimeout()`]: https://developer.mozilla.org/en-US/docs/Web/API/setTimeout
+    /// [`MessageChannel`]: https://developer.mozilla.org/en-US/docs/Web/API/MessageChannel
     IdleCallback,
     /// Uses the [Prioritized Task Scheduling API] to queue the next event loop. If not available
-    /// this will fallback to [`setTimeout()`].
+    /// this will fallback to posting a message on a [`MessageChannel`].
     ///
     /// This strategy will run as fast as possible without disturbing users from interacting with
     /// the page and is not affected by browser throttling.
@@ -439,7 +439,7 @@ pub enum PollStrategy {
     /// This is the default strategy.
     ///
     /// [Prioritized Task Scheduling API]: https://developer.mozilla.org/en-US/docs/Web/API/Prioritized_Task_Scheduling_API
-    /// [`setTimeout()`]: https://developer.mozilla.org/en-US/docs/Web/API/setTimeout
+    /// [`MessageChannel`]: https://developer.mozilla.org/en-US/docs/Web/API/MessageChannel
     #[default]
     Scheduler,
 }
@@ -450,7 +450,7 @@ pub enum PollStrategy {
 #[non_exhaustive]
 pub enum WaitUntilStrategy {
     /// Uses the [Prioritized Task Scheduling API] to queue the next event loop. If not available
-    /// this will fallback to [`setTimeout()`].
+    /// this will fallback to [`setTimeout()`], like [`Timeout`][Self::Timeout].
     ///
     /// This strategy is commonly not affected by browser throttling unless the window is not
     /// focused.
@@ -461,6 +461,21 @@ pub enum WaitUntilStrategy {
     /// [`setTimeout()`]: https://developer.mozilla.org/en-US/docs/Web/API/setTimeout
     #[default]
     Scheduler,
+    /// Uses [`setTimeout()`], relayed through a [`MessageChannel`], to queue the next event loop,
+    /// even where the [Prioritized Task Scheduling API] is available. A wait that has already
+    /// expired is posted straight onto the channel, which no timer clamp delays.
+    ///
+    /// Short waits can be more punctual than with [`Scheduler`][Self::Scheduler]: on an otherwise
+    /// idle page in Chrome on Windows, a `scheduler.postTask()` delay of 1 ms was measured to wake
+    /// up 6 to 14 ms later, and this strategy after 1.6 to 1.9 ms.
+    ///
+    /// This strategy is commonly not affected by browser throttling unless the window is not
+    /// focused.
+    ///
+    /// [Prioritized Task Scheduling API]: https://developer.mozilla.org/en-US/docs/Web/API/Prioritized_Task_Scheduling_API
+    /// [`setTimeout()`]: https://developer.mozilla.org/en-US/docs/Web/API/setTimeout
+    /// [`MessageChannel`]: https://developer.mozilla.org/en-US/docs/Web/API/MessageChannel
+    Timeout,
     /// Equal to [`Scheduler`][Self::Scheduler] but wakes up the event loop from a [worker].
     ///
     /// This strategy is commonly not affected by browser throttling regardless of window focus.

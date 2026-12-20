@@ -33,6 +33,7 @@ enum Inner {
         _timeout_closure: Closure<dyn FnMut()>,
     },
     Worker(MessagePort),
+    Channel(MessagePort),
 }
 
 impl Schedule {
@@ -66,6 +67,7 @@ impl Schedule {
                     Self::new_timeout(window.clone(), f, Some(duration))
                 }
             },
+            WaitUntilStrategy::Timeout => Self::new_timeout(window.clone(), f, Some(duration)),
             WaitUntilStrategy::Worker => Self::new_worker(f, duration),
         }
     }
@@ -128,14 +130,10 @@ impl Schedule {
         port_1.set_onmessage(Some(closure.as_ref().unchecked_ref()));
         port_1.start();
 
-        let port_2 = channel.port2();
-        let timeout_closure = Closure::new(move || {
-            port_2.post_message(&JsValue::UNDEFINED).expect("Failed to send message")
-        });
-        let handle = if let Some(duration) = duration {
-            // `Duration::as_millis()` always rounds down (because of truncation), we want to round
-            // up instead. This makes sure that the we never wake up **before** the given time.
-            let duration = duration
+        // `Duration::as_millis()` always rounds down (because of truncation), we want to round
+        // up instead. This makes sure that the we never wake up **before** the given time.
+        let duration = duration.map_or(0, |duration| {
+            duration
                 .as_secs()
                 .try_into()
                 .ok()
@@ -148,16 +146,28 @@ impl Schedule {
                         .expect("millis are somehow bigger then 1K");
                     secs.checked_add(millis)
                 })
-                .unwrap_or(i32::MAX);
+                .unwrap_or(i32::MAX)
+        });
 
-            window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        let port_2 = channel.port2();
+
+        // Without a delay, post straight onto the channel: `setTimeout()` clamps a timeout below
+        // 4 ms to 4 ms once timers are nested more than five deep, as they are when this runs from
+        // a timer the page keeps rescheduling, and a message has no such clamp.
+        if duration == 0 {
+            port_2.post_message(&JsValue::UNDEFINED).expect("Failed to send message");
+            return Schedule { _closure: closure, inner: Inner::Channel(port_1) };
+        }
+
+        let timeout_closure = Closure::new(move || {
+            port_2.post_message(&JsValue::UNDEFINED).expect("Failed to send message")
+        });
+        let handle = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
                 timeout_closure.as_ref().unchecked_ref(),
                 duration,
             )
-        } else {
-            window.set_timeout_with_callback(timeout_closure.as_ref().unchecked_ref())
-        }
-        .expect("Failed to set timeout");
+            .expect("Failed to set timeout");
 
         Schedule {
             _closure: closure,
@@ -219,7 +229,7 @@ impl Drop for Schedule {
                 port.close();
                 port.set_onmessage(None);
             },
-            Inner::Worker(port) => {
+            Inner::Worker(port) | Inner::Channel(port) => {
                 port.close();
                 port.set_onmessage(None);
             },
@@ -317,3 +327,6 @@ extern "C" {
     #[wasm_bindgen(method, setter, js_name = signal)]
     fn set_signal(this: &SchedulerPostTaskOptions, value: &AbortSignal);
 }
+
+#[cfg(test)]
+mod tests;

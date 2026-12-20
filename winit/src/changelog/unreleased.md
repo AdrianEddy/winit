@@ -47,6 +47,8 @@ changelog entry.
 ### Added
 
 - Add `WindowType::Dialog` and `WindowAttributes::with_modal()`, implemented on Wayland, Windows and macOS. On Wayland, a normal window with the same parent is created if the compositor lacks `xdg-dialog-v1`.
+- On Web, add `WaitUntilStrategy::Timeout`, which waits with `setTimeout()` even where the
+  Prioritized Task Scheduling API is available.
 
 ### Changed
 
@@ -57,6 +59,9 @@ changelog entry.
 - On Wayland, creating a window whose parent is not a Wayland window, not a window created by the
   same event loop, or a popup now fails with `CreateWindowError::InvalidAttribute`. Previously,
   the parent was silently ignored.
+- On Web, `ControlFlow::Poll` and an expired `ControlFlow::WaitUntil` that fall back from the
+  Prioritized Task Scheduling API post a message on a `MessageChannel` instead of calling
+  `setTimeout(…, 0)`, which browsers clamp to 4 ms when timers are nested.
 
 ### Fixed
 
