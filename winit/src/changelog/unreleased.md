@@ -62,6 +62,8 @@ changelog entry.
 - Add `EventTime` and `WindowEvent::event_time()`, implemented on Android, iOS, macOS, Wayland,
   Web, Windows, and X11.
 - Add `HistoricalMoveEvent`, reported in `WindowEvent::PointerMoved::history`.
+- On Web, add `WaitUntilStrategy::Timeout`, which waits with `setTimeout()` even where the
+  Prioritized Task Scheduling API is available.
 
 ### Changed
 
@@ -77,6 +79,9 @@ changelog entry.
   other platforms.
 - On Web, coalesced pointer samples from `getCoalescedEvents()` are now reported in
   `WindowEvent::PointerMoved::history`, instead of as separate `WindowEvent::PointerMoved` events.
+- On Web, `ControlFlow::Poll` and an expired `ControlFlow::WaitUntil` that fall back from the
+  Prioritized Task Scheduling API post a message on a `MessageChannel` instead of calling
+  `setTimeout(…, 0)`, which browsers clamp to 4 ms when timers are nested.
 
 ### Fixed
 
