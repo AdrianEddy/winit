@@ -200,9 +200,10 @@ pub fn character_map_and_combine_key(
                         Ok(Some(key)) => Some(key),
                         Ok(None) => None,
                         Err(err) => {
+                            // Not the characters: they are what the user has typed.
                             tracing::warn!(
-                                "KeyEvent: Failed to combine 'dead key' accent '{accent}' with \
-                                 '{unicode}': {err:?}"
+                                "KeyEvent: Failed to combine a 'dead key' accent with a \
+                                 character: {err:?}"
                             );
                             None
                         },
