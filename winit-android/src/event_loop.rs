@@ -498,9 +498,8 @@ impl EventLoop {
 
         self.pending_redraw |= self.redraw_flag.get_and_reset();
 
-        timeout = if self.running
-            && (self.pending_redraw
-                || self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed))
+        timeout = if (self.running && self.pending_redraw)
+            || self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed)
         {
             // If we already have work to do then we don't want to block on the next poll
             Some(Duration::ZERO)
@@ -532,11 +531,10 @@ impl EventLoop {
                     //
                     // For now, user_events and redraw_requests are the only reasons to expect
                     // a wake up here so we can ignore the wake up if there are no events/requests.
-                    // We also ignore wake ups while suspended.
+                    // While paused, only a redraw request waits.
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
-                    if !self.running
-                        || (!self.pending_redraw
-                            && !self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed))
+                    if !(self.running && self.pending_redraw)
+                        && !self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed)
                     {
                         return;
                     }

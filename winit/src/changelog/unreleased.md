@@ -98,3 +98,5 @@ changelog entry.
 - On Android, fix the last finger lifted being reported as the primary pointer when it wasn't.
 - On Android, fix fingers staying down for good when the system dropped the end of their gesture:
   they leave when the next one starts, or when the window goes.
+- On Android, fix `EventLoopProxy::wake_up` failing to wake the event loop
+  while the application is paused or before its first `onResume`.
