@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -16,9 +16,7 @@ use winit_core::cursor::{Cursor, CustomCursor, CustomCursorSource};
 use winit_core::error::{
     CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, RequestError,
 };
-use winit_core::event::{
-    self, DeviceId, FingerId, Force, HistoricalMoveEvent, StartCause, SurfaceSizeWriter,
-};
+use winit_core::event::{self, DeviceId, EventTime, StartCause, SurfaceSizeWriter};
 use winit_core::event_loop::never_return::EventLoopExtNeverReturn;
 use winit_core::event_loop::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit_core::event_loop::register::EventLoopExtRegister;
@@ -36,6 +34,7 @@ use winit_core::window::{
 };
 
 use crate::keycodes;
+use crate::pointer::{Pointers, Sample};
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 
@@ -117,7 +116,7 @@ pub struct EventLoop {
     running: bool,
     pending_redraw: bool,
     cause: StartCause,
-    primary_pointer: Option<FingerId>,
+    pointers: Pointers,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
 }
@@ -134,6 +133,9 @@ impl Default for PlatformSpecificEventLoopAttributes {
     }
 }
 
+/// `MotionEvent.FLAG_CANCELED`.
+const FLAG_CANCELED: u32 = 0x20;
+
 // Android currently only supports one window
 const GLOBAL_WINDOW: WindowId = WindowId::from_raw(0);
 
@@ -149,13 +151,18 @@ impl EventLoop {
              Android",
         );
 
+        // `GameActivity` copies no axis but the position unless it is told to.
+        for axis in [Axis::Pressure, Axis::Tilt, Axis::Orientation, Axis::Hscroll, Axis::Vscroll] {
+            android_app.enable_motion_axis(axis);
+        }
+
         let event_loop_proxy = Arc::new(EventLoopProxy::new(android_app.create_waker()));
 
         let redraw_flag = SharedFlag::new();
 
         Ok(Self {
             android_app: android_app.clone(),
-            primary_pointer: None,
+            pointers: Pointers::default(),
             window_target: ActiveEventLoop {
                 app: android_app.clone(),
                 control_flow: Cell::new(ControlFlow::default()),
@@ -198,6 +205,10 @@ impl EventLoop {
                     app.can_create_surfaces(&self.window_target);
                 },
                 MainEvent::TerminateWindow { .. } => {
+                    // Android may keep the end of what a pointer was doing to itself.
+                    self.pointers.leave_all(&mut |event| {
+                        app.window_event(&self.window_target, GLOBAL_WINDOW, event)
+                    });
                     app.destroy_surfaces(&self.window_target);
                 },
                 MainEvent::WindowResized { .. } => resized = true,
@@ -291,6 +302,10 @@ impl EventLoop {
             },
         }
 
+        self.pointers.leave_overdue(Instant::now(), &mut |event| {
+            app.window_event(&self.window_target, GLOBAL_WINDOW, event)
+        });
+
         if self.window_target.event_loop_proxy.wake_up.swap(false, Ordering::Relaxed) {
             app.proxy_wake_up(&self.window_target);
         }
@@ -331,160 +346,50 @@ impl EventLoop {
         let mut input_status = InputStatus::Handled;
         match event {
             InputEvent::MotionEvent(motion_event) => {
-                let device_id = Some(DeviceId::from_raw(motion_event.device_id() as i64));
                 let action = motion_event.action();
-                let event_time =
-                    Some(event::EventTime(Duration::from_nanos(motion_event.event_time() as u64)));
-
-                let pointers: Option<
-                    Box<dyn Iterator<Item = android_activity::input::Pointer<'_>>>,
-                > = match action {
-                    MotionAction::Down
-                    | MotionAction::PointerDown
-                    | MotionAction::Up
-                    | MotionAction::PointerUp => Some(Box::new(std::iter::once(
-                        motion_event.pointer_at_index(motion_event.pointer_index()),
-                    ))),
-                    MotionAction::Move | MotionAction::Cancel => {
-                        Some(Box::new(motion_event.pointers()))
-                    },
-                    // TODO mouse events
-                    _ => None,
+                // This tells of every pointer that is down, the others of one.
+                let pointers = match action {
+                    MotionAction::Move => 0..motion_event.pointer_count(),
+                    _ => motion_event.pointer_index()..motion_event.pointer_index() + 1,
                 };
-
-                for pointer in pointers.into_iter().flatten() {
-                    let tool_type = pointer.tool_type();
+                // `GameActivity` hands over no more pointers than it has room for.
+                for index in pointers.take_while(|index| *index < motion_event.pointer_count()) {
+                    let pointer = motion_event.pointer_at_index(index);
                     let position = PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
-                    trace!(
-                        "Input event {device_id:?}, {action:?}, loc={position:?}, \
-                         pointer={pointer:?}, tool_type={tool_type:?}"
+                    trace!("Input event {action:?}, loc={position:?}, pointer={pointer:?}");
+                    let time = |nanos: i64| Some(EventTime(Duration::from_nanos(nanos as u64)));
+                    let sample = Sample {
+                        time: time(motion_event.event_time()),
+                        device: motion_event.device_id(),
+                        pointer: pointer.pointer_id(),
+                        source: motion_event.source(),
+                        tool: pointer.tool_type(),
+                        buttons: motion_event.button_state(),
+                        position,
+                        pressure: pointer.pressure(),
+                        tilt: pointer.axis_value(Axis::Tilt),
+                        orientation: pointer.orientation(),
+                        scroll: (
+                            pointer.axis_value(Axis::Hscroll),
+                            pointer.axis_value(Axis::Vscroll),
+                        ),
+                        canceled: motion_event.flags().0 & FLAG_CANCELED != 0,
+                    };
+                    let mut history = pointer.history().map(|past| Sample {
+                        time: time(past.event_time()),
+                        position: PhysicalPosition { x: past.x() as _, y: past.y() as _ },
+                        pressure: past.pressure(),
+                        tilt: past.axis_value(Axis::Tilt),
+                        orientation: past.orientation(),
+                        ..sample
+                    });
+                    self.pointers.handle(
+                        action,
+                        &sample,
+                        &mut history,
+                        Instant::now(),
+                        &mut |event| app.window_event(&self.window_target, GLOBAL_WINDOW, event),
                     );
-                    let finger_id = FingerId::from_raw(pointer.pointer_id() as usize);
-                    let force = Some(Force::Normalized(pointer.pressure() as f64));
-
-                    match action {
-                        MotionAction::Down | MotionAction::PointerDown => {
-                            let primary = action == MotionAction::Down;
-                            if primary {
-                                self.primary_pointer = Some(finger_id);
-                            }
-                            let event = event::WindowEvent::PointerEntered {
-                                device_id,
-                                event_time,
-                                primary,
-                                position,
-                                kind: match tool_type {
-                                    android_activity::input::ToolType::Finger => {
-                                        event::PointerKind::Touch(finger_id)
-                                    },
-                                    // TODO mouse events
-                                    android_activity::input::ToolType::Mouse => continue,
-                                    _ => event::PointerKind::Unknown,
-                                },
-                            };
-                            app.window_event(&self.window_target, GLOBAL_WINDOW, event);
-                            let event = event::WindowEvent::PointerButton {
-                                device_id,
-                                event_time,
-                                primary,
-                                state: event::ElementState::Pressed,
-                                position,
-                                button: match tool_type {
-                                    android_activity::input::ToolType::Finger => {
-                                        event::ButtonSource::Touch { finger_id, force }
-                                    },
-                                    // TODO mouse events
-                                    android_activity::input::ToolType::Mouse => continue,
-                                    _ => event::ButtonSource::Unknown(0),
-                                },
-                                is_macos_activation_click: false,
-                            };
-                            app.window_event(&self.window_target, GLOBAL_WINDOW, event);
-                        },
-                        MotionAction::Move => {
-                            let mut history = Vec::with_capacity(pointer.history().len());
-                            for h in pointer.history() {
-                                let event_time =
-                                    event::EventTime(Duration::from_nanos(h.event_time() as u64));
-                                let position = PhysicalPosition { x: h.x() as _, y: h.y() as _ };
-                                let force = Some(Force::Normalized(h.pressure() as f64));
-                                let source = match tool_type {
-                                    android_activity::input::ToolType::Finger => {
-                                        event::PointerSource::Touch { finger_id, force }
-                                    },
-                                    // TODO mouse events
-                                    android_activity::input::ToolType::Mouse => continue,
-                                    _ => event::PointerSource::Unknown,
-                                };
-
-                                history
-                                    .push(HistoricalMoveEvent::new(event_time, position, source));
-                            }
-                            let primary = self.primary_pointer == Some(finger_id);
-                            let event = event::WindowEvent::PointerMoved {
-                                device_id,
-                                event_time,
-                                primary,
-                                position,
-                                source: match tool_type {
-                                    android_activity::input::ToolType::Finger => {
-                                        event::PointerSource::Touch { finger_id, force }
-                                    },
-                                    // TODO mouse events
-                                    android_activity::input::ToolType::Mouse => continue,
-                                    _ => event::PointerSource::Unknown,
-                                },
-                                history,
-                            };
-                            app.window_event(&self.window_target, GLOBAL_WINDOW, event);
-                        },
-                        MotionAction::Up | MotionAction::PointerUp | MotionAction::Cancel => {
-                            let primary = action == MotionAction::Up
-                                || (action == MotionAction::Cancel
-                                    && self.primary_pointer == Some(finger_id));
-
-                            if primary {
-                                self.primary_pointer = None;
-                            }
-
-                            if let MotionAction::Up | MotionAction::PointerUp = action {
-                                let event = event::WindowEvent::PointerButton {
-                                    device_id,
-                                    event_time,
-                                    primary,
-                                    state: event::ElementState::Released,
-                                    position,
-                                    button: match tool_type {
-                                        android_activity::input::ToolType::Finger => {
-                                            event::ButtonSource::Touch { finger_id, force }
-                                        },
-                                        // TODO mouse events
-                                        android_activity::input::ToolType::Mouse => continue,
-                                        _ => event::ButtonSource::Unknown(0),
-                                    },
-                                    is_macos_activation_click: false,
-                                };
-                                app.window_event(&self.window_target, GLOBAL_WINDOW, event);
-                            }
-
-                            let event = event::WindowEvent::PointerLeft {
-                                device_id,
-                                event_time,
-                                primary,
-                                position: Some(position),
-                                kind: match tool_type {
-                                    android_activity::input::ToolType::Finger => {
-                                        event::PointerKind::Touch(finger_id)
-                                    },
-                                    // TODO mouse events
-                                    android_activity::input::ToolType::Mouse => continue,
-                                    _ => event::PointerKind::Unknown,
-                                },
-                            };
-                            app.window_event(&self.window_target, GLOBAL_WINDOW, event);
-                        },
-                        _ => unreachable!(),
-                    }
                 }
             },
             InputEvent::KeyEvent(key) => {
@@ -574,7 +479,10 @@ impl EventLoop {
                 },
             };
 
-            min_timeout(control_flow_timeout, timeout)
+            let leave_timeout =
+                self.pointers.deadline().map(|at| at.saturating_duration_since(start));
+
+            min_timeout(leave_timeout, min_timeout(control_flow_timeout, timeout))
         };
 
         let android_app = self.android_app.clone(); // Don't borrow self as part of poll expression

@@ -64,6 +64,8 @@ changelog entry.
 - Add `HistoricalMoveEvent`, reported in `WindowEvent::PointerMoved::history`.
 - On Web, add `WaitUntilStrategy::Timeout`, which waits with `setTimeout()` even where the
   Prioritized Task Scheduling API is available.
+- On Android, report mice, touchpads and pens: hovering, buttons, the wheel, and a pen's pressure,
+  tilt and side buttons.
 
 ### Changed
 
@@ -109,3 +111,11 @@ changelog entry.
   activates a hidden window, which its show activates, nor a window created with
   `WindowAttributes::with_active(false)`, and leaving fullscreen no longer shows a hidden window.
 - On Android, exit the event loop when the `Activity` is destroyed, and allow a new one once it has been dropped.
+- On Android with `GameActivity`, fix the force of a touch, which was always 0, and a panic at the
+  ninth finger.
+- On Android, a touch's force no longer goes above 1.
+- On Android 13 and later, fix a touch that the system takes for a palm ending as a release. It now
+  leaves without one, as other canceled touches do.
+- On Android, fix the last finger lifted being reported as the primary pointer when it wasn't.
+- On Android, fix fingers staying down for good when the system dropped the end of their gesture:
+  they leave when the next one starts, or when the window goes.

@@ -74,6 +74,7 @@
 
 mod event_loop;
 mod keycodes;
+mod pointer;
 
 use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
 use winit_core::window::Window as CoreWindow;
