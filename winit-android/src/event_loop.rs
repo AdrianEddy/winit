@@ -506,8 +506,10 @@ impl EventLoop {
                     },
                 }
             },
+            // Not the event itself: it holds the text the user has typed.
+            InputEvent::TextEvent(_) => warn!("Unhandled android_activity input event: TextEvent"),
             _ => {
-                warn!("Unknown android_activity input event {event:?}")
+                warn!("Unknown android_activity input event {:?}", std::mem::discriminant(event))
             },
         }
 
