@@ -287,6 +287,11 @@ pub enum WindowEvent {
     /// The pointer has left the window.
     ///
     /// Should be emitted regardless of window focus.
+    ///
+    /// ## Platform-specific
+    ///
+    /// **Android:** A mouse or a tablet tool that leaves with a button still pressed was taken away
+    /// by the system, as a touch is: no release follows.
     PointerLeft {
         device_id: Option<DeviceId>,
 
@@ -1306,6 +1311,8 @@ pub struct TabletToolData {
     ///
     /// ## Platform-specific
     ///
+    /// **Android:** Has no mechanism to detect support, so this will always be [`Some`].
+    ///
     /// **Web:** Has no mechanism to detect device support, so this will always be [`Some`] with
     /// default values unless browser support is lacking.
     pub angle: Option<TabletToolAngle>,
@@ -1526,9 +1533,9 @@ impl ElementState {
 /// [`Self::Back`] and [`Self::Forward`] are supported on most platforms
 /// (when using a compatible mouse).
 ///
-/// - **Android, iOS:** Currently not supported.
+/// - **iOS:** Currently not supported.
 /// - **Orbital:** Only left/right/middle buttons are supported at this time.
-/// - **Web, Windows:** Supports left/right/middle/back/forward buttons.
+/// - **Android, Web, Windows:** Supports left/right/middle/back/forward buttons.
 /// - **Wayland:** Supports buttons 0..=15.
 /// - **macOS:** Supports all button variants.
 /// - **X11:** Technically supports further buttons than this (0..=250), these are emitted in
