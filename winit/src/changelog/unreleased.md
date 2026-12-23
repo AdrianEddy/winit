@@ -54,6 +54,8 @@ changelog entry.
   client-side decorations are drawn with are read again.
 - On macOS, add `ApplicationHandlerExtMacOS::key_equivalent`, with which an application keeps a key
   press that would go to an item of its menu bar.
+- Add `Window::set_focusable()` and `WindowAttributes::with_focusable()`, for a window that doesn't
+  take the keyboard focus, implemented on Windows, macOS and X11.
 - On Android, report mice, touchpads and pens: hovering, buttons, the wheel, and a pen's pressure,
   tilt and side buttons.
 

@@ -1,11 +1,12 @@
 #![allow(clippy::unnecessary_cast)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use dispatch2::MainThreadBound;
 use dpi::{Position, Size};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::{MainThreadMarker, Message, define_class};
+use objc2::{DefinedClass, MainThreadMarker, Message, define_class};
 use objc2_app_kit::{NSPanel, NSResponder, NSWindow};
 use objc2_foundation::NSObject;
 use tracing::trace_span;
@@ -327,6 +328,11 @@ impl CoreWindow for Window {
         self.maybe_wait_on_main(|delegate| delegate.show_window_menu(position))
     }
 
+    fn set_focusable(&self, focusable: bool) -> Result<(), RequestError> {
+        self.maybe_wait_on_main(|delegate| delegate.set_focusable(focusable));
+        Ok(())
+    }
+
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), RequestError> {
         self.maybe_wait_on_main(|delegate| delegate.set_cursor_hittest(hittest));
         Ok(())
@@ -367,6 +373,7 @@ impl CoreWindow for Window {
 define_class!(
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[name = "WinitWindow"]
+    #[ivars = Focusable]
     #[derive(Debug)]
     pub struct WinitWindow;
 
@@ -375,13 +382,13 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main_window(&self) -> bool {
             let _entered = trace_span!("canBecomeMainWindow").entered();
-            true
+            self.ivars().0.get()
         }
 
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             let _entered = trace_span!("canBecomeKeyWindow").entered();
-            true
+            self.ivars().0.get()
         }
     }
 );
@@ -389,6 +396,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[name = "WinitPanel"]
+    #[ivars = Focusable]
     #[derive(Debug)]
     pub struct WinitPanel;
 
@@ -399,10 +407,24 @@ define_class!(
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             let _entered = trace_span!("canBecomeKeyWindow").entered();
-            true
+            self.ivars().0.get()
         }
     }
 );
+
+/// Whether the window can become the key window ([`CoreWindow::set_focusable`]).
+#[derive(Debug)]
+pub struct Focusable(pub(crate) Cell<bool>);
+
+impl Focusable {
+    /// That of a window of winit's own.
+    pub(crate) fn of(window: &NSWindow) -> Option<&Focusable> {
+        match window.downcast_ref::<WinitWindow>() {
+            Some(window) => Some(window.ivars()),
+            None => window.downcast_ref::<WinitPanel>().map(|panel| panel.ivars()),
+        }
+    }
+}
 
 pub(super) fn window_id(window: &NSWindow) -> WindowId {
     WindowId::from_raw(window as *const _ as usize)

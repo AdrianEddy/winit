@@ -14,7 +14,7 @@ pub use positioner::{WindowAnchor, WindowConstraintAdjustment, WindowGravity};
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::Cursor;
-use crate::error::RequestError;
+use crate::error::{NotSupportedError, RequestError};
 use crate::icon::Icon;
 use crate::monitor::{Fullscreen, MonitorHandle};
 
@@ -195,6 +195,8 @@ pub struct WindowAttributes {
     /// - `false` — the popup is non-activating and the parent window keeps focus (Win32:
     ///   `WS_EX_NOACTIVATE`, macOS: `NSWindowStyleMask::NonactivatingPanel`, Wayland: no grab).
     pub active: bool,
+    /// See [`WindowAttributes::with_focusable`].
+    pub focusable: bool,
     pub cursor: Cursor,
     pub(crate) parent_window: Option<SendSyncRawWindowHandle>,
     pub fullscreen: Option<Fullscreen>,
@@ -485,6 +487,25 @@ impl WindowAttributes {
         self
     }
 
+    /// Whether the window can get the keyboard focus.
+    ///
+    /// The default is `true`. See [`Window::set_focusable`] for details.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **macOS:** A window created with `false` is an [`NSPanel`] that doesn't activate the
+    ///   application either when it is clicked, and that stays while another application is active.
+    ///   That is for the window's life: [`Window::set_focusable`] lets such a panel have the
+    ///   keyboard, but a click on it still doesn't activate the application, and a click on a
+    ///   window that was created with `true` still does.
+    ///
+    /// [`NSPanel`]: https://developer.apple.com/documentation/appkit/nspanel
+    #[inline]
+    pub fn with_focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
     /// Modifies the cursor icon of the window.
     ///
     /// The default is [`CursorIcon::Default`].
@@ -627,6 +648,7 @@ impl Clone for WindowAttributes {
             content_protected: self.content_protected,
             window_level: self.window_level,
             active: self.active,
+            focusable: self.focusable,
             cursor: self.cursor.clone(),
             parent_window: self.parent_window.clone(),
             fullscreen: self.fullscreen.clone(),
@@ -648,6 +670,7 @@ impl Default for WindowAttributes {
             resizable: true,
             visible: true,
             active: true,
+            focusable: true,
             surface_resize_increments: Default::default(),
             content_protected: Default::default(),
             min_surface_size: Default::default(),
@@ -1566,6 +1589,25 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   The foreground window is left as it is, also when it does not have the keyboard focus
     ///   ([#4345](https://github.com/rust-windowing/winit/issues/4345)).
     fn focus_window(&self);
+
+    /// Sets whether the window can get the keyboard focus.
+    ///
+    /// A window that can't is for a palette, an on-screen keyboard or a notification: it is shown,
+    /// clicked and used without taking the focus from the window that the user types into.
+    /// [`Window::focus_window`] does nothing for it. A window that has the focus when it is told
+    /// so keeps it until another window gets it.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows:** `WS_EX_NOACTIVATE`, and a hook of the thread for the calls that activate such
+    ///   a window all the same. Its taskbar button stays: see `set_skip_taskbar`.
+    /// - **X11:** The `input` field of `WM_HINTS`, which window managers follow.
+    /// - **iOS / Android / Wayland / Web / Orbital:** Always returns an
+    ///   [`RequestError::NotSupported`].
+    fn set_focusable(&self, focusable: bool) -> Result<(), RequestError> {
+        let _ = focusable;
+        Err(NotSupportedError::new("set_focusable is not supported").into())
+    }
 
     /// Gets whether the window has keyboard focus.
     ///

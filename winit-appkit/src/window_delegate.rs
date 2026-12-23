@@ -69,7 +69,7 @@ use super::cursor::{CustomCursor, cursor_from_icon};
 use super::monitor::{self, MonitorHandle, flip_window_screen_coordinates, get_display_id};
 use super::util::cgerr;
 use super::view::WinitView;
-use super::window::{WinitPanel, WinitWindow, window_id};
+use super::window::{Focusable, WinitPanel, WinitWindow, window_id};
 use crate::data_transfer::ns_drag_operation_to_dnd_action;
 use crate::{BlurMaterial, OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 
@@ -843,7 +843,7 @@ fn new_window(
 
             let window: Option<Retained<WinitPanel>> = unsafe {
                 msg_send![
-                    super(mtm.alloc().set_ivars(())),
+                    super(mtm.alloc().set_ivars(Focusable(Cell::new(attrs.focusable)))),
                     initWithContentRect: frame,
                     styleMask: masks,
                     backing: NSBackingStoreType::Buffered,
@@ -855,7 +855,7 @@ fn new_window(
         } else {
             let window: Option<Retained<WinitWindow>> = unsafe {
                 msg_send![
-                    super(mtm.alloc().set_ivars(())),
+                    super(mtm.alloc().set_ivars(Focusable(Cell::new(attrs.focusable)))),
                     initWithContentRect: frame,
                     styleMask: masks,
                     backing: NSBackingStoreType::Buffered,
@@ -865,6 +865,12 @@ fn new_window(
 
             window?.as_super().retain()
         };
+
+        // A panel leaves the screen with the application by default. One that can't get the focus
+        // is there for the window that has it, which can be another application's.
+        if !attrs.focusable {
+            window.setHidesOnDeactivate(false);
+        }
 
         // It is very important for correct memory management that we
         // disable the extra release that would otherwise happen when
@@ -926,7 +932,8 @@ fn new_window(
             // `WindowDelegate::new`), so that showing the window doesn't make macOS
             // switch away from an active fullscreen Space or attempt Split View tiling.
             window.setCollectionBehavior(
-                window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                (window.collectionBehavior() - NSWindowCollectionBehavior::FullScreenPrimary)
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
             );
         }
         // Center window if the position is not set or it doesn't have any parent
@@ -1013,6 +1020,10 @@ impl WindowDelegate {
         if is_dialog {
             // A dialog can't be minimized independently of its parent.
             attrs.enabled_buttons.remove(WindowButtons::MINIMIZE);
+        }
+        // A click on a window that can't get the focus doesn't activate the application either.
+        if !attrs.focusable {
+            macos_attrs.panel = true;
         }
         if is_popup {
             // A popup is an undecorated, non-activating panel with no titlebar buttons. Model it
@@ -1182,7 +1193,7 @@ impl WindowDelegate {
         if attrs.visible {
             if delegate.ivars().modal_parent.is_some() {
                 delegate.begin_modal_sheet();
-            } else if attrs.active {
+            } else if attrs.active && attrs.focusable {
                 // Tightly linked with `app_state::window_activation_hack`
                 window.makeKeyAndOrderFront(None);
             } else {
@@ -1404,7 +1415,8 @@ impl WindowDelegate {
             return;
         }
         match visible {
-            true => self.window().makeKeyAndOrderFront(None),
+            true if self.is_focusable() => self.window().makeKeyAndOrderFront(None),
+            true => self.window().orderFront(None),
             false => self.window().orderOut(None),
         }
     }
@@ -1855,6 +1867,17 @@ impl WindowDelegate {
     pub fn show_window_menu(&self, _position: Position) {}
 
     #[inline]
+    pub fn set_focusable(&self, focusable: bool) {
+        if let Some(window) = Focusable::of(self.window()) {
+            window.0.set(focusable);
+        }
+    }
+
+    /// Whether the window can become the key window.
+    fn is_focusable(&self) -> bool {
+        self.window().canBecomeKeyWindow()
+    }
+
     pub fn set_cursor_hittest(&self, hittest: bool) {
         self.window().setIgnoresMouseEvents(!hittest);
     }
@@ -1911,7 +1934,20 @@ impl WindowDelegate {
         let mask = self.saved_style();
 
         self.set_style_mask(mask);
+        self.set_panel_fullscreen(false);
         self.set_maximized(maximized);
+    }
+
+    /// A panel enters fullscreen only with `FullScreenPrimary`, which a resizable window needn't
+    /// say. It has that no longer than it is fullscreen: one that is shown over a fullscreen window
+    /// would become fullscreen too, on a space of its own.
+    fn set_panel_fullscreen(&self, fullscreen: bool) {
+        let window = self.window();
+        if window.downcast_ref::<WinitPanel>().is_some() {
+            let mut behavior = window.collectionBehavior();
+            behavior.set(NSWindowCollectionBehavior::FullScreenPrimary, fullscreen);
+            window.setCollectionBehavior(behavior);
+        }
     }
 
     #[inline]
@@ -2136,6 +2172,7 @@ impl WindowDelegate {
                     self.set_style_mask(required);
                     self.ivars().saved_style.set(Some(curr_mask));
                 }
+                self.set_panel_fullscreen(true);
 
                 toggle_fullscreen(self.window());
             },
@@ -2216,7 +2253,8 @@ impl WindowDelegate {
             if !resizable {
                 new_mask &= !NSWindowStyleMask::Resizable;
             }
-            new_mask
+            // A panel that doesn't activate the application stays one.
+            new_mask | (self.window().styleMask() & NSWindowStyleMask::NonactivatingPanel)
         };
         self.set_style_mask(new_mask);
     }
@@ -2315,7 +2353,7 @@ impl WindowDelegate {
         let is_minimized = self.window().isMiniaturized();
         let is_visible = self.window().isVisible();
 
-        if !is_minimized && is_visible {
+        if !is_minimized && is_visible && self.is_focusable() {
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             self.window().makeKeyAndOrderFront(None);

@@ -1205,7 +1205,7 @@ impl CoreWindow for Window {
                     // window over; it activates no other.
                     let flags = window_state.lock().unwrap().window_flags;
                     let mut bounds_flags = SWP_ASYNCWINDOWPOS | SWP_NOZORDER;
-                    if !flags.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE) {
+                    if !(flags.contains(WindowFlags::VISIBLE) && flags.activates()) {
                         bounds_flags |= SWP_NOACTIVATE;
                     }
                     #[cfg(test)]
@@ -1410,6 +1410,9 @@ impl CoreWindow for Window {
         self.thread_executor.execute_in_thread(move || {
             let hwnd = window.hwnd();
             let window_flags = window_state.lock().unwrap().window_flags();
+            if window_flags.contains(WindowFlags::NOT_FOCUSABLE) {
+                return;
+            }
             let is_visible = window_flags.contains(WindowFlags::VISIBLE);
             let is_minimized = util::is_minimized(hwnd);
             let is_foreground = hwnd == unsafe { GetForegroundWindow() };
@@ -1418,6 +1421,23 @@ impl CoreWindow for Window {
                 unsafe { activate_window(hwnd) };
             }
         });
+    }
+
+    fn set_focusable(&self, focusable: bool) -> Result<(), RequestError> {
+        let window = self.window;
+        let window_state = Arc::clone(&self.window_state);
+        self.thread_executor.execute_in_thread(move || {
+            let state = window_state.lock().unwrap();
+            // Asked from another thread, it can come after the window's end: nothing may be kept
+            // for a handle that another window gets.
+            if crate::bands::is_this_window(window.hwnd(), state.lifetime) {
+                WindowState::set_window_flags(state, window.hwnd(), |f| {
+                    f.set(WindowFlags::NOT_FOCUSABLE, !focusable)
+                });
+            }
+        });
+
+        Ok(())
     }
 
     #[inline]
@@ -1925,6 +1945,7 @@ unsafe fn init(
         .set(WindowFlags::ALWAYS_ON_BOTTOM, attributes.window_level == WindowLevel::AlwaysOnBottom);
     window_flags.set(WindowFlags::NO_BACK_BUFFER, win_attributes.no_redirection_bitmap);
     window_flags.set(WindowFlags::MARKER_ACTIVATE, attributes.active);
+    window_flags.set(WindowFlags::NOT_FOCUSABLE, !attributes.focusable);
     window_flags.set(WindowFlags::TRANSPARENT, attributes.transparent);
     // WindowFlags::VISIBLE and MAXIMIZED are set down below after the window has been configured.
     // Popups are never resizable, matching the Wayland and macOS backends (and avoiding the
@@ -2137,7 +2158,7 @@ unsafe fn init(
     if fullscreen.is_some() {
         win.set_fullscreen(fullscreen);
         let flags = win.window_state_lock().window_flags;
-        if flags.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE) {
+        if flags.contains(WindowFlags::VISIBLE) && flags.activates() {
             unsafe { activate_window(win.window.hwnd()) };
         }
     } else if maximized {
@@ -2424,6 +2445,8 @@ mod placement;
 
 #[cfg(test)]
 mod creation_tests;
+#[cfg(test)]
+mod focusable_tests;
 #[cfg(test)]
 mod placement_tests;
 

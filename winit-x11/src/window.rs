@@ -246,6 +246,11 @@ impl CoreWindow for Window {
         self.0.has_focus()
     }
 
+    fn set_focusable(&self, focusable: bool) -> Result<(), RequestError> {
+        self.0.set_focusable(focusable);
+        Ok(())
+    }
+
     fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
         self.0.request_user_attention(request_type);
     }
@@ -403,6 +408,7 @@ pub struct SharedState {
     // for a window being created.
     pub destroyed: bool,
     pub has_focus: bool,
+    pub focusable: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
     // Whether `WM_STATE` was `IconicState` when last read; kept while the window is withdrawn.
@@ -448,6 +454,7 @@ impl SharedState {
             surface_resize_increments: None,
             base_size: None,
             has_focus: false,
+            focusable: window_attributes.focusable,
             cursor_hittest: None,
             iconic: false,
             reported_state: WindowState::empty(),
@@ -893,6 +900,10 @@ impl UnownedWindow {
                 .check()
             );
 
+            if !window_attrs.focusable {
+                window.set_input_hint(false);
+            }
+
             // Set window icons
             if let Some(icon) =
                 window_attrs.window_icon.as_ref().and_then(|icon| icon.cast_ref::<RgbaIcon>())
@@ -1131,7 +1142,7 @@ impl UnownedWindow {
         let fullscreen_atom = atoms[_NET_WM_STATE_FULLSCREEN];
         let flusher = self.set_netwm(fullscreen.into(), (fullscreen_atom, 0, 0, 0));
 
-        if fullscreen {
+        if fullscreen && self.shared_state_lock().focusable {
             // Ensure that the fullscreen window receives input focus to prevent
             // locking up the user's display.
             self.xconn
@@ -2612,7 +2623,7 @@ impl UnownedWindow {
             Visibility::YesWait | Visibility::No => false,
         };
 
-        if is_visible && !is_minimized {
+        if is_visible && !is_minimized && self.shared_state_lock().focusable {
             self.xconn
                 .send_client_msg(
                     self.xwindow,
@@ -2634,8 +2645,24 @@ impl UnownedWindow {
         }
     }
 
+    pub fn set_focusable(&self, focusable: bool) {
+        self.shared_state_lock().focusable = focusable;
+        self.set_input_hint(focusable);
+    }
+
+    /// Whether the window manager may give the window the focus: the `input` field of `WM_HINTS`.
+    /// The window is of ICCCM's "No Input" model without it, as winit doesn't take part in
+    /// `WM_TAKE_FOCUS` (ICCCM section 4.1.7).
+    fn set_input_hint(&self, input: bool) {
+        self.change_wm_hints(|hints| hints.input = Some(input));
+    }
+
     #[inline]
     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
+        self.change_wm_hints(|hints| hints.urgent = request_type.is_some());
+    }
+
+    fn change_wm_hints(&self, change: impl FnOnce(&mut WmHints)) {
         let mut wm_hints =
             WmHints::get(self.xconn.xcb_connection(), self.xwindow as xproto::Window)
                 .ok()
@@ -2643,7 +2670,7 @@ impl UnownedWindow {
                 .flatten()
                 .unwrap_or_default();
 
-        wm_hints.urgent = request_type.is_some();
+        change(&mut wm_hints);
         wm_hints
             .set(self.xconn.xcb_connection(), self.xwindow as xproto::Window)
             .expect_then_ignore_error("Failed to set WM hints");

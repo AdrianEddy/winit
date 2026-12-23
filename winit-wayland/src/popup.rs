@@ -55,7 +55,7 @@ impl Popup {
             constraint_adjustment,
             ..
         } = attributes.positioner.unwrap_or_default();
-        let grab_keyboard = attributes.active;
+        let grab_keyboard = attributes.active && attributes.focusable;
 
         let parent_window_state = parent_state.lock().unwrap();
 
