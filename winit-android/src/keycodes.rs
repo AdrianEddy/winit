@@ -1,8 +1,10 @@
 use android_activity::AndroidApp;
-use android_activity::input::{KeyAction, KeyEvent, KeyMapChar, Keycode};
+use android_activity::input::{KeyCharacterMap, KeyMapChar, Keycode, MetaState};
 use winit_core::keyboard::{
     Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey,
 };
+
+use crate::keyboard::KeyMap;
 
 pub fn to_physical_key(keycode: Keycode) -> PhysicalKey {
     PhysicalKey::Code(match keycode {
@@ -171,68 +173,38 @@ pub fn to_physical_key(keycode: Keycode) -> PhysicalKey {
     })
 }
 
-/// Tries to map the `key_event` to a `KeyMapChar` containing a unicode character or dead key accent
-///
-/// This takes a `KeyEvent` and looks up its corresponding `KeyCharacterMap` and
-/// uses that to try and map the `key_code` + `meta_state` to a unicode
-/// character or a dead key that can be combined with the next key press.
-pub fn character_map_and_combine_key(
-    app: &AndroidApp,
-    key_event: &KeyEvent<'_>,
-    combining_accent: &mut Option<char>,
-) -> Option<KeyMapChar> {
-    let device_id = key_event.device_id();
+/// The `KeyCharacterMap` of the keyboard with id `device`, which answers nothing where Android
+/// gives none.
+pub(crate) fn key_map(app: &AndroidApp, device: i32) -> impl KeyMap {
+    app.device_key_character_map(device)
+        .map_err(|err| {
+            tracing::warn!("Failed to look up `KeyCharacterMap` for device {device}: {err:?}")
+        })
+        .ok()
+}
 
-    let key_map = match app.device_key_character_map(device_id) {
-        Ok(key_map) => key_map,
-        Err(err) => {
-            tracing::warn!("Failed to look up `KeyCharacterMap` for device {device_id}: {err:?}");
-            return None;
-        },
-    };
+impl KeyMap for Option<KeyCharacterMap> {
+    fn character(&self, keycode: Keycode, meta: MetaState) -> KeyMapChar {
+        let Some(map) = self else { return KeyMapChar::None };
+        map.get(keycode, meta).unwrap_or_else(|err| {
+            tracing::warn!("Failed to get a key's character: {err:?}");
+            KeyMapChar::None
+        })
+    }
 
-    match key_map.get(key_event.key_code(), key_event.meta_state()) {
-        Ok(KeyMapChar::Unicode(unicode)) => {
-            // Only do dead key combining on key down
-            if key_event.action() == KeyAction::Down {
-                let combined_unicode = if let Some(accent) = combining_accent {
-                    match key_map.get_dead_char(*accent, unicode) {
-                        Ok(Some(key)) => Some(key),
-                        Ok(None) => None,
-                        Err(err) => {
-                            // Not the characters: they are what the user has typed.
-                            tracing::warn!(
-                                "KeyEvent: Failed to combine a 'dead key' accent with a \
-                                 character: {err:?}"
-                            );
-                            None
-                        },
-                    }
-                } else {
-                    Some(unicode)
-                };
-                *combining_accent = None;
-                combined_unicode.map(KeyMapChar::Unicode)
-            } else {
-                Some(KeyMapChar::Unicode(unicode))
-            }
-        },
-        Ok(KeyMapChar::CombiningAccent(accent)) => {
-            if key_event.action() == KeyAction::Down {
-                *combining_accent = Some(accent);
-            }
-            Some(KeyMapChar::CombiningAccent(accent))
-        },
-        Ok(KeyMapChar::None) => {
-            // Leave any combining_accent state in tact (seems to match how other
-            // Android apps work)
+    fn combine(&self, accent: char, character: char) -> Option<char> {
+        self.as_ref()?.get_dead_char(accent, character).unwrap_or_else(|err| {
+            // Not the characters: they are what the user has typed.
+            tracing::warn!("Failed to combine a dead key's accent with a character: {err:?}");
             None
-        },
-        Err(err) => {
-            tracing::warn!("KeyEvent: Failed to get key map character: {err:?}");
-            *combining_accent = None;
-            None
-        },
+        })
+    }
+
+    fn is_full(&self) -> bool {
+        // By its number: `KeyboardType` is one off up to android-activity 0.6.1.
+        const FULL: u32 = 4;
+        let Some(map) = self else { return true };
+        map.get_keyboard_type().map_or(true, |keyboard| u32::from(keyboard) == FULL)
     }
 }
 

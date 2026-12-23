@@ -73,6 +73,7 @@
 #![warn(clippy::exhaustive_enums)]
 
 mod event_loop;
+mod keyboard;
 mod keycodes;
 mod pointer;
 
