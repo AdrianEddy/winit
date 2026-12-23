@@ -9,7 +9,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSDragOperation, NSDraggingSession, NSEvent, NSEventPhase,
-    NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSEventType, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsRedrawPolicy, NSWindow,
 };
 use objc2_core_foundation::CGRect;
@@ -110,6 +110,14 @@ fn get_left_modifier_code(key: &Key) -> KeyCode {
         Key::Named(NamedKey::Meta) => KeyCode::MetaLeft,
         _ => unreachable!(),
     }
+}
+
+/// Who gets a key press that may stand for an item of the menu bar.
+enum Press {
+    Application,
+    MenuBar,
+    /// Its moment has passed: the application did something else when it heard of it.
+    Nobody,
 }
 
 #[derive(Debug)]
@@ -570,6 +578,30 @@ define_class!(
                     event: key_event,
                     is_synthetic: false,
                 });
+            }
+        }
+
+        // AppKit offers a press that may stand for a menu item to the key window's views before the
+        // menu bar.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let _entered = debug_span!("performKeyEquivalent:").entered();
+
+            // Every view of the window is asked, and the press belongs to the one that has the
+            // keyboard, which may be a subview that isn't winit's.
+            let press = if self.has_keyboard() && event.r#type() == NSEventType::KeyDown {
+                self.whose_press(event)
+            } else {
+                Press::MenuBar
+            };
+            match press {
+                Press::Application => {
+                    let _: () = unsafe { msg_send![self, keyDown: event] };
+                    true
+                },
+                Press::Nobody => true,
+                // The subviews are asked by `NSView`.
+                Press::MenuBar => unsafe { msg_send![super(self), performKeyEquivalent: event] },
             }
         }
 
@@ -1180,6 +1212,41 @@ impl WinitView {
 
     pub(super) fn option_as_alt(&self) -> OptionAsAlt {
         self.ivars().option_as_alt.get()
+    }
+
+    /// Whether key presses go to this view.
+    fn has_keyboard(&self) -> bool {
+        (**self).window().is_some_and(|window| {
+            window.isKeyWindow()
+                && window.firstResponder().is_some_and(|responder| *responder == ***self)
+        })
+    }
+
+    fn whose_press(&self, event: &NSEvent) -> Press {
+        let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
+        let current = app.currentEvent();
+        let event = replace_event(event, self.option_as_alt());
+        self.update_modifiers(&event, false);
+        // `ModifiersChanged` may have closed the window.
+        if !self.has_keyboard() {
+            return Press::Nobody;
+        }
+        let key_event = create_key_event(&event, true, event.isARepeat());
+        let window_id = window_id(&self.window());
+        let kept = self.ivars().app_state.ask_handler(|app, event_loop| {
+            app.macos_handler()
+                .is_some_and(|handler| handler.key_equivalent(event_loop, window_id, &key_event))
+        });
+        // The application took other events meanwhile, in a loop of its own such as a modal
+        // panel's. What the user did after the press has happened already.
+        if app.currentEvent() != current {
+            return Press::Nobody;
+        }
+        match kept {
+            Some(true) if self.has_keyboard() => Press::Application,
+            Some(true) => Press::Nobody,
+            Some(false) | None => Press::MenuBar,
+        }
     }
 
     /// Update modifiers if `event` has something different

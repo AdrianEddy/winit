@@ -1,4 +1,5 @@
 use crate::application::ApplicationHandler;
+use crate::event::KeyEvent;
 use crate::event_loop::ActiveEventLoop;
 use crate::window::WindowId;
 
@@ -48,5 +49,42 @@ pub trait ApplicationHandlerExtMacOS: ApplicationHandler {
         let _ = event_loop;
         let _ = window_id;
         let _ = action;
+    }
+
+    /// A key was pressed that may stand for an item of the menu bar, and the window is asked first.
+    ///
+    /// AppKit offers such a press to the views of the key window before it offers it to the menu
+    /// bar. Return `true` to keep it: the menu bar doesn't get it, and it is handled like any other
+    /// press right after this call, which sends a [`WindowEvent::KeyboardInput`] unless an input
+    /// method takes it. An application whose text field has the focus keeps <kbd>Cmd+C</kbd> this
+    /// way, though its menu bar has a "Copy" item with that key.
+    ///
+    /// Answer without an event loop of your own, such as a modal panel's: once it has taken another
+    /// event, nobody gets the press. Nor does anybody get one that is kept by a window that doesn't
+    /// have the keyboard any more.
+    ///
+    /// With `false`, the default, the menu bar comes first, and a press that stands for none of its
+    /// items is handled like any other.
+    ///
+    /// A key that is held is asked about again for every repeat ([`KeyEvent::repeat`]).
+    ///
+    /// AppKit needs the answer at once. So this isn't called, and the menu bar comes first, while
+    /// the application is handling another event.
+    ///
+    /// This corresponds to the [`performKeyEquivalent:`] method on `NSView`.
+    ///
+    /// [`WindowEvent::KeyboardInput`]: crate::event::WindowEvent::KeyboardInput
+    /// [`performKeyEquivalent:`]: https://developer.apple.com/documentation/appkit/nsview/performkeyequivalent(with:)?language=objc
+    #[doc(alias = "performKeyEquivalent:")]
+    fn key_equivalent(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        window_id: WindowId,
+        event: &KeyEvent,
+    ) -> bool {
+        let _ = event_loop;
+        let _ = window_id;
+        let _ = event;
+        false
     }
 }

@@ -52,6 +52,8 @@ changelog entry.
 - On Wayland, add `ActiveEventLoopExtWayland::reload_decoration_settings` and
   `ActiveEventLoopExtWayland::set_decoration_settings_refresh`, for when the desktop settings that
   client-side decorations are drawn with are read again.
+- On macOS, add `ApplicationHandlerExtMacOS::key_equivalent`, with which an application keeps a key
+  press that would go to an item of its menu bar.
 - On Android, report mice, touchpads and pens: hovering, buttons, the wheel, and a pen's pressure,
   tilt and side buttons.
 

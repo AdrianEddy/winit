@@ -125,6 +125,9 @@ winit-common = { workspace = true, features = [
 [dev-dependencies]
 winit.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSText", "NSTextView"] }
+
 # A nested run loop inside an event handler (#3992): on the main thread, so no test harness.
 [[test]]
 harness = false
@@ -133,6 +136,11 @@ name = "proxy_wake_in_nested_run_loop"
 [[test]]
 harness = false
 name = "queued_event_in_nested_run_loop"
+
+# A key press and the menu bar: on the main thread too.
+[[test]]
+harness = false
+name = "key_equivalent"
 
 [package.metadata.docs.rs]
 features = ["serde"]
