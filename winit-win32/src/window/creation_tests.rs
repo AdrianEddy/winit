@@ -17,11 +17,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GA_PARENT, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetDesktopWindow, GetWindow, GetWindowLongW, HWND_BOTTOM, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsWindow, IsWindowVisible, IsZoomed, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WM_SHOWWINDOW,
-    WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    GetDesktopWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, HWND_BOTTOM,
+    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, LWA_ALPHA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow,
+    WM_SHOWWINDOW, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use winit_core::error::CreateWindowError;
 use winit_core::window::{Window as _, WindowAttributes, WindowId, WindowLevel, WindowType};
@@ -696,6 +697,65 @@ fn an_owned_window_keeps_its_style() {
         let records = trace::take();
         assert_ne!(styles(u.hwnd()).1 & WS_EX_APPWINDOW, 0, "the control has the taskbar bit");
         assert!(adds_tab(&records, u.hwnd()), "the control gets an AddTab");
+    });
+}
+
+/// **An extended style that the application set on the window stays through winit's own writes**: a
+/// tool window (`WS_EX_TOOLWINDOW`) and a window with an alpha (`WS_EX_LAYERED`) are still that
+/// after the show, a change of `set_resizable` and of the level, a maximize and a hide. The styles
+/// that are winit's follow its flags: `WS_EX_TRANSPARENT` and `WS_EX_LAYERED` come and go with
+/// `set_cursor_hittest`, at once on a minimized window too, and an alpha outlasts them. RED with
+/// the style of the flags written as it is: the show takes both styles away.
+#[test]
+fn the_application_s_extended_styles_stay() {
+    ts::run(|fx| {
+        let own = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        let w = fx.window(ts::attributes(NONE));
+        let hwnd = w.hwnd();
+        let kept = || styles(hwnd).1 & own;
+        unsafe {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (styles(hwnd).1 | own) as i32);
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 128, LWA_ALPHA), 0, "gate: an alpha");
+        }
+        w.set_visible(true);
+        assert_eq!(kept(), own, "shown");
+        w.set_resizable(false);
+        assert_eq!(kept(), own, "not resizable");
+        w.set_window_level(WindowLevel::AlwaysOnTop);
+        assert_eq!(kept(), own, "on top");
+        w.set_window_level(WindowLevel::Normal);
+        w.set_maximized(true);
+        assert_eq!(kept(), own, "maximized");
+        let mut alpha = 0;
+        let read = unsafe { GetLayeredWindowAttributes(hwnd, ptr::null_mut(), &mut alpha, &mut 0) };
+        assert!(read != 0 && alpha == 128, "the alpha: {alpha}");
+        w.set_cursor_hittest(false).unwrap();
+        w.set_cursor_hittest(true).unwrap();
+        assert_eq!(kept(), own, "takes the cursor again");
+        w.set_visible(false);
+        assert_eq!(kept(), own, "hidden");
+
+        // winit's own: a click-through window.
+        let c = fx.window(ts::attributes(NONE).with_visible(true));
+        let hwnd = c.hwnd();
+        let through = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let set = || styles(hwnd).1 & through;
+        assert_eq!(set(), 0, "gate");
+        c.set_cursor_hittest(false).unwrap();
+        assert_eq!(set(), through, "ignores the cursor");
+        c.set_resizable(false);
+        assert_eq!(set(), through, "ignores the cursor, not resizable");
+        c.set_cursor_hittest(true).unwrap();
+        assert_eq!(set(), 0, "takes the cursor");
+        c.set_minimized(true);
+        c.set_cursor_hittest(false).unwrap();
+        c.set_minimized(false);
+        assert_eq!(set(), through, "ignores the cursor, told while minimized");
+        c.set_minimized(true);
+        c.set_cursor_hittest(true).unwrap();
+        c.set_minimized(false);
+        assert_eq!(set(), 0, "takes the cursor, told while minimized");
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0, "restored");
     });
 }
 

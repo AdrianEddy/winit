@@ -92,6 +92,9 @@ changelog entry.
 - On Wayland, fix `Window::set_theme` and `Window::set_decorations` called from another thread not
   redrawing the client-side decorations of a window whose event loop is idle.
 - On Windows, fix incorrect detection of the system theme.
+- On Windows, keep the extended styles that the application set on the window itself, such as
+  `WS_EX_TOOLWINDOW` or `WS_EX_LAYERED` with an alpha. Showing the window, or any other change of
+  its style by winit, took them away.
 - On Windows, fix `Window::surface_position` always returning `(0, 0)`: it is now the offset of the
   client area in the window.
 - On Windows, create a window given a position on the monitor that holds it, at that monitor's DPI,
