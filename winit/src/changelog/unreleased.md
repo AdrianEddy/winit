@@ -119,3 +119,4 @@ changelog entry.
   a US one, without text, and `KeyEvent::key_without_modifiers` without Shift too.
 - On Android, report Tab and Enter as named keys, and the keypad without Num Lock as the arrows, Home,
   End and so on.
+- On Windows, keep the theme given to `Window::set_theme` when a system setting changes.
