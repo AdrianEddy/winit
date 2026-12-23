@@ -1599,8 +1599,8 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   desktop's color scheme, as read with the desktop settings the decorations are drawn with.
     ///   `None` again doesn't read it again. An application that hears of the desktop's changes
     ///   itself calls `ActiveEventLoopExtWayland::reload_decoration_settings` instead.
-    /// - **X11:** Sets `_GTK_THEME_VARIANT` hint to `dark` or `light` and if `None` is used, it
-    ///   will default to  [`Theme::Dark`].
+    /// - **X11:** Sets the `_GTK_THEME_VARIANT` hint to `dark` or `light`. `None` removes it, and
+    ///   the window manager chooses.
     /// - **iOS / Android / Web / Orbital:** Unsupported.
     fn set_theme(&self, theme: Option<Theme>);
 
