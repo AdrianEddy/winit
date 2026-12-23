@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use dpi::LogicalSize;
@@ -144,37 +145,24 @@ impl WindowState {
 
         let stateless = Self::is_stateless(configure);
 
-        let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
+        if let Some(frame) = self.frame.as_mut() {
             // Configure the window states.
             frame.update_state(configure.state);
+        }
 
-            match configure.new_size {
-                (Some(width), Some(height)) => {
-                    let (width, height) = frame.subtract_borders(width, height);
-                    let width = width.map(|w| w.get()).unwrap_or(1);
-                    let height = height.map(|h| h.get()).unwrap_or(1);
-                    ((width, height).into(), false)
-                },
-                (..) if stateless => (self.stateless_size, true),
-                _ => (self.size, true),
-            }
-        } else {
-            match configure.new_size {
-                (Some(width), Some(height)) => ((width.get(), height.get()).into(), false),
-                _ if stateless => (self.stateless_size, true),
-                _ => (self.size, true),
-            }
-        };
+        let own_size = if stateless { self.stateless_size } else { self.size };
+        let mut new_size = self.surface_size_in(configure, own_size);
+        let constrain = configure.new_size.0.is_none() || configure.new_size.1.is_none();
 
-        // Apply configure bounds only when compositor let the user decide what size to pick.
-        if constrain {
-            let bounds = self.surface_size_bounds(configure);
+        // Apply configure bounds only where the compositor let the user decide what size to pick.
+        let bounds = self.surface_size_bounds(configure);
+        if configure.new_size.0.is_none() {
             new_size.width =
-                bounds.0.map(|bound_w| new_size.width.min(bound_w.get())).unwrap_or(new_size.width);
-            new_size.height = bounds
-                .1
-                .map(|bound_h| new_size.height.min(bound_h.get()))
-                .unwrap_or(new_size.height);
+                bounds.0.map_or(new_size.width, |bound| new_size.width.min(bound.get()));
+        }
+        if configure.new_size.1.is_none() {
+            new_size.height =
+                bounds.1.map_or(new_size.height, |bound| new_size.height.min(bound.get()));
         }
 
         // Apply size increments.
@@ -211,6 +199,26 @@ impl WindowState {
         }
 
         new_size
+    }
+
+    /// The surface size in a window of the size that `configure` asks for: what the client side
+    /// decorations leave of it, if they are shown. A dimension that it leaves to the client is that
+    /// of `own_size`.
+    pub(super) fn surface_size_in(
+        &self,
+        configure: &WindowConfigure,
+        own_size: LogicalSize<u32>,
+    ) -> LogicalSize<u32> {
+        let (width, height) = configure.new_size;
+        let given = (width.unwrap_or(NonZeroU32::MIN), height.unwrap_or(NonZeroU32::MIN));
+        let (inner_width, inner_height) = match self.frame.as_ref() {
+            Some(frame) => frame.subtract_borders(given.0, given.1),
+            None => (Some(given.0), Some(given.1)),
+        };
+        LogicalSize::new(
+            width.map_or(own_size.width, |_| inner_width.map_or(1, NonZeroU32::get)),
+            height.map_or(own_size.height, |_| inner_height.map_or(1, NonZeroU32::get)),
+        )
     }
 
     /// Update the last-received configure and resize if necessary.

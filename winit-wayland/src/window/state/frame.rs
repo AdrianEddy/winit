@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dpi::LogicalSize;
 use sctk::compositor::FrameCallbackData;
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
@@ -24,6 +25,15 @@ pub enum FrameCallbackState {
     Requested,
     /// The callback was marked as done, and user could receive redraw requested
     Received,
+}
+
+/// What a change of the client side decorations asks of the event loop.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecorateChange {
+    /// To send and draw it.
+    pub redraw: bool,
+    /// To tell the application of the surface's new size.
+    pub resized: bool,
 }
 
 impl WindowState {
@@ -178,13 +188,13 @@ impl WindowState {
         }
     }
 
-    /// Whether show or hide client side decorations. Returns whether that is a change, which the
-    /// event loop has to send and draw.
+    /// Whether show or hide client side decorations. Returns what the event loop has to do about
+    /// it.
     #[inline]
-    pub fn set_decorate(&mut self, decorate: bool) -> bool {
+    pub fn set_decorate(&mut self, decorate: bool) -> DecorateChange {
         let changed = decorate != self.decorate;
         if !changed && !self.prefer_csd {
-            return false;
+            return DecorateChange::default();
         }
 
         self.decorate = decorate;
@@ -192,7 +202,8 @@ impl WindowState {
         let last_configure = match &self.window {
             WindowType::Window { last_configure, .. }
             | WindowType::Dialog { last_configure, .. } => last_configure,
-            WindowType::Popup { .. } => return false, // Popup does not have any decoration
+            // Popup does not have any decoration
+            WindowType::Popup { .. } => return DecorateChange::default(),
         };
 
         match last_configure.as_ref().map(|configure| configure.decoration_mode) {
@@ -216,9 +227,28 @@ impl WindowState {
                 settings.frame_shown();
             }
             frame.set_hidden(!decorate);
-            // Force the resize.
-            self.resize(self.size);
         }
-        changed
+
+        let old_size = self.size;
+        if self.frame.is_some() {
+            // Force the resize. A maximized, fullscreen or tiled window keeps the size that the
+            // compositor gave it, so the surface makes room for the decorations, or takes theirs.
+            // Any other window grows or shrinks by them.
+            let size = self.configured_surface_size().unwrap_or(self.size);
+            self.resize(size);
+        }
+        DecorateChange { redraw: changed, resized: self.size != old_size }
+    }
+
+    /// The surface size in a window whose size is the compositor's to say.
+    fn configured_surface_size(&self) -> Option<LogicalSize<u32>> {
+        let (WindowType::Window { last_configure, .. } | WindowType::Dialog { last_configure, .. }) =
+            &self.window
+        else {
+            return None;
+        };
+        let configure =
+            last_configure.as_ref().filter(|configure| !Self::is_stateless(configure))?;
+        Some(self.surface_size_in(configure, self.size))
     }
 }

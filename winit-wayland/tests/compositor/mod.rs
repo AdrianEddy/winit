@@ -24,7 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem};
 
-use dpi::LogicalSize;
+use dpi::{LogicalSize, PhysicalSize};
 use rustix::event::{PollFd, PollFlags};
 use rwh_06::HasDisplayHandle;
 use wayland_backend::client::Backend;
@@ -202,6 +202,27 @@ impl Session {
         self.app.redraws
     }
 
+    /// The sizes that the application was told of, in order.
+    pub fn sizes(&self) -> &[PhysicalSize<u32>] {
+        &self.app.sizes
+    }
+
+    /// How often the application was told to draw while the surface had another size than the one
+    /// that it was told of last.
+    pub fn redraws_at_another_size(&self) -> usize {
+        self.app.redraws_at_another_size
+    }
+
+    /// Have the application show or hide the decorations as it is told of its next state.
+    pub fn set_decorations_at_next_state(&mut self, shown: bool) {
+        self.app.decorations_at_next_state = Some(shown);
+    }
+
+    /// Have the application show or hide the decorations as it is told of a surface this high.
+    pub fn set_decorations_at_height(&mut self, height: u32, shown: bool) {
+        self.app.decorations_at_height = Some((height, shown));
+    }
+
     /// How long making each window took, the session's first window first.
     pub fn creation_times(&self) -> &[Duration] {
         &self.app.creation_times
@@ -367,6 +388,10 @@ struct App {
     pending: Vec<Pending>,
     log: Vec<Entry>,
     redraws: usize,
+    redraws_at_another_size: usize,
+    sizes: Vec<PhysicalSize<u32>>,
+    decorations_at_next_state: Option<bool>,
+    decorations_at_height: Option<(u32, bool)>,
 }
 
 /// What the application does at the end of its next turn.
@@ -402,8 +427,25 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.log.push(Entry::Scale(scale_factor))
             },
-            WindowEvent::StateChanged(state) => self.log.push(Entry::State(state)),
-            WindowEvent::RedrawRequested => self.redraws += 1,
+            WindowEvent::StateChanged(state) => {
+                self.log.push(Entry::State(state));
+                if let Some(shown) = self.decorations_at_next_state.take() {
+                    self.window.as_ref().expect("the window").set_decorations(shown);
+                }
+            },
+            WindowEvent::RedrawRequested => {
+                self.redraws += 1;
+                let size = self.window.as_ref().map(|window| window.surface_size());
+                self.redraws_at_another_size += usize::from(size != self.sizes.last().copied());
+            },
+            WindowEvent::SurfaceResized(size) => {
+                self.sizes.push(size);
+                if let Some((_, shown)) =
+                    self.decorations_at_height.take_if(|(height, _)| *height == size.height)
+                {
+                    self.window.as_ref().expect("the window").set_decorations(shown);
+                }
+            },
             _ => {},
         }
     }
@@ -629,6 +671,8 @@ struct Toplevel {
     xdg_surface: XdgSurface,
     xdg_toplevel: XdgToplevel,
     configured: bool,
+    /// The window geometry that the client set last: x, y, width and height.
+    geometry: Option<[i32; 4]>,
 }
 
 impl Server {
@@ -722,6 +766,12 @@ impl Server {
         let states = states.iter().flat_map(|&state| u32::from(state).to_ne_bytes()).collect();
         toplevel.xdg_toplevel.configure(width, height, states);
         toplevel.xdg_surface.configure(serial);
+    }
+
+    /// The window geometry that the client set last for its first window: x, y, width and height.
+    pub fn geometry(&self) -> [i32; 4] {
+        let toplevel = self.toplevels.first().expect("the client's window");
+        toplevel.geometry.expect("a window geometry")
     }
 
     /// `wl_surface.preferred_buffer_scale`.
@@ -895,7 +945,14 @@ impl Dispatch<XdgSurface, WlSurface> for Server {
                     xdg_surface: xdg_surface.clone(),
                     xdg_toplevel,
                     configured: false,
+                    geometry: None,
                 });
+            },
+            xdg_surface::Request::SetWindowGeometry { x, y, width, height } => {
+                let toplevel = state.toplevels.iter_mut().find(|t| t.xdg_surface == *xdg_surface);
+                if let Some(toplevel) = toplevel {
+                    toplevel.geometry = Some([x, y, width, height]);
+                }
             },
             xdg_surface::Request::GetPopup { .. } => unreachable!("the test has no popup"),
             _ => {},

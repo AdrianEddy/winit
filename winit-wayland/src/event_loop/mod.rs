@@ -408,14 +408,11 @@ impl EventLoop {
 
                     let size = window.surface_size_physical();
 
-                    // Mark the window as needed a redraw.
-                    state
-                        .window_requests
-                        .get_mut()
-                        .get_mut(&window_id)
-                        .unwrap()
-                        .redraw_requested
-                        .store(true, Ordering::Relaxed);
+                    // Mark the window as needed a redraw. The size is the one after the
+                    // application's own requests too.
+                    let requests = state.window_requests.get_mut().get(&window_id).unwrap();
+                    requests.take_resized();
+                    requests.redraw_requested.store(true, Ordering::Relaxed);
 
                     size
                 });
@@ -471,6 +468,23 @@ impl EventLoop {
         });
 
         for window_id in window_ids.iter() {
+            // The surface has another size since a request of the application's, from a handler of
+            // this turn or before it. It is told before it draws: the window's geometry goes with
+            // the next frame, and the frame has to fill it.
+            let resized = self.with_state(|state| {
+                let requests = state.window_requests.get_mut().get(window_id)?;
+                if requests.closed.load(Ordering::Relaxed) || !requests.take_resized() {
+                    return None;
+                }
+                requests.redraw_requested.store(true, Ordering::Relaxed);
+                let window = state.windows.get_mut().get(window_id)?.lock().unwrap();
+                Some(window.surface_size_physical())
+            });
+            if let Some(size) = resized {
+                let event = WindowEvent::SurfaceResized(size);
+                app.window_event(&self.active_event_loop, *window_id, event);
+            }
+
             if self.with_state(|state| state.window_requests.get_mut().get(window_id).is_none()) {
                 continue; // The element might not exist anymore so just ignore
             }
@@ -492,6 +506,13 @@ impl EventLoop {
                     state.windows.get_mut().get_mut(window_id).unwrap().lock().unwrap();
 
                 if window.frame_callback_state() == FrameCallbackState::Requested {
+                    return None;
+                }
+
+                // The size changed once more as the application was told of it: it hears of that in
+                // the next turn, and draws then.
+                let requests = state.window_requests.get_mut().get(window_id).unwrap();
+                if requests.resized.load(Ordering::Relaxed) {
                     return None;
                 }
 

@@ -89,6 +89,9 @@ changelog entry.
   session, and the event loop proxy is woken or an event is queued meanwhile.
   Such calls are now delivered once the outer handler returns.
 - On Wayland, fix text not being copied to some application due to missing some mime types.
+- On Wayland, a maximized or tiled window keeps the size that the compositor gave it when its
+  client-side decorations are shown or hidden: the surface is resized, with a
+  `WindowEvent::SurfaceResized`. It kept its size before, and the window broke the configured one.
 - On Wayland, fix `Window::current_monitor` panicking when another library on the
   same connection, such as an embedded browser, binds `wl_output`s of its own.
 - On Wayland, give a window that was tiled to a half or a quarter of the screen its own size back when

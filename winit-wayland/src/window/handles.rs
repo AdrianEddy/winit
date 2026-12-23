@@ -119,6 +119,10 @@ pub struct WindowRequests {
 
     /// Redraw Requested.
     pub redraw_requested: AtomicBool,
+
+    /// The surface has another size, by a request and not by a configure. The application isn't
+    /// told yet.
+    pub resized: AtomicBool,
 }
 
 impl WindowRequests {
@@ -128,5 +132,9 @@ impl WindowRequests {
 
     pub fn take_redraw_requested(&self) -> bool {
         self.redraw_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn take_resized(&self) -> bool {
+        self.resized.swap(false, Ordering::Relaxed)
     }
 }

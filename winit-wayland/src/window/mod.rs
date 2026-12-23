@@ -71,6 +71,7 @@ pub(crate) fn finish_window_setup(
     let window_requests = Arc::new(WindowRequests {
         redraw_requested: AtomicBool::new(true),
         closed: AtomicBool::new(false),
+        resized: AtomicBool::new(false),
     });
     state.window_requests.get_mut().insert(window_id, window_requests.clone());
 

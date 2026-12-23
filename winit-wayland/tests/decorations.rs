@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+use dpi::PhysicalSize;
+use wayland_protocols::xdg::shell::server::xdg_toplevel::State;
 use winit_core::window::Theme;
 use winit_wayland::DecorationSettingsRefresh;
 
@@ -460,6 +462,142 @@ fn a_layout_change_moves_the_buttons_and_keeps_an_explicit_theme() {
             let header = session.query(|server| server.header_commits(0).pop().expect("a header"));
             assert!(!header.drawn_between(right.start, right.end), "nothing left on the right");
             assert!(!header.is_dark(), "the explicit light theme is kept");
+        },
+    );
+}
+
+/// A maximized or tiled window has the size that the compositor gave it. The surface makes room for
+/// the decorations and takes theirs, the application is told of its new size, and the window's
+/// geometry stays, whichever thread asks.
+#[test]
+fn a_configured_window_keeps_its_size_as_its_decorations_go_and_come() {
+    let (_desktop, setup) = Desktop::new(false);
+    scripted_with(
+        "a_configured_window_keeps_its_size_as_its_decorations_go_and_come",
+        GLOBALS,
+        on_request(setup),
+        |mut session| {
+            let window = session.shared_window();
+            let floating = window.surface_size();
+            for states in [&[State::Maximized][..], &[State::TiledLeft, State::TiledTop]] {
+                session.script(move |server| server.configure_to(1920, 1080, states));
+                let decorated = window.surface_size();
+                let header = 1080 - decorated.height;
+                assert!(decorated.width == 1920 && header > 0, "{decorated:?}");
+
+                for on_another_thread in [false, true] {
+                    for shown in [false, true] {
+                        let told = session.sizes().len();
+                        let asked = window.clone();
+                        if on_another_thread {
+                            thread::spawn(move || asked.set_decorations(shown)).join().unwrap();
+                        } else {
+                            asked.set_decorations(shown);
+                        }
+                        let top = if shown { header } else { 0 };
+                        let whole = [0, -(top as i32), 1920, 1080];
+                        session.wait_for("the geometry", move |server| server.geometry() == whole);
+                        let size = PhysicalSize::new(1920, 1080 - top);
+                        assert_eq!(window.surface_size(), size, "{states:?}, shown: {shown}");
+                        assert_eq!(session.sizes()[told..], [size], "{states:?}, shown: {shown}");
+                    }
+                }
+
+                session.script(|server| server.configure(&[]));
+                assert_eq!(window.surface_size(), floating, "the size before {states:?}");
+            }
+        },
+    );
+}
+
+/// The application hides the decorations as it is told that it is maximized. It is told of the
+/// surface's new size in the same turn, before the frame, which goes to the compositor with the
+/// window's geometry and has to fill it. RED with the size told a turn later.
+#[test]
+fn a_size_that_a_handler_changed_is_told_before_the_frame() {
+    let (_desktop, setup) = Desktop::new(false);
+    scripted_with(
+        "a_size_that_a_handler_changed_is_told_before_the_frame",
+        GLOBALS,
+        on_request(setup),
+        |mut session| {
+            session.settle();
+            let (told, stale) = (session.sizes().len(), session.redraws_at_another_size());
+            session.set_decorations_at_next_state(false);
+            session.script(|server| server.configure_to(1920, 1080, &[State::Maximized]));
+            let sizes = &session.sizes()[told..];
+            assert!(sizes.len() == 2 && sizes[0].height < 1080, "with the decorations: {sizes:?}");
+            assert_eq!(sizes[1], PhysicalSize::new(1920, 1080), "and without them");
+            assert_eq!(session.redraws_at_another_size(), stale);
+            assert_eq!(session.query(|server| server.geometry()), [0, 0, 1920, 1080]);
+
+            // They come back as it is told that they are gone: no frame of either size between.
+            session.window().set_decorations(true);
+            session.settle();
+            let (told, stale) = (session.sizes().len(), session.redraws_at_another_size());
+            let drawn = session.redraws();
+            session.set_decorations_at_height(1080, true);
+            session.window().set_decorations(false);
+            session.settle();
+            let heights: Vec<_> = session.sizes()[told..].iter().map(|size| size.height).collect();
+            assert!(matches!(heights[..], [1080, decorated] if decorated < 1080), "{heights:?}");
+            assert_eq!(session.redraws_at_another_size(), stale);
+            assert!(session.redraws() > drawn, "it draws once it has heard of the last size");
+        },
+    );
+}
+
+/// A configure can give one dimension and leave the other to the client. The given one is that of
+/// the window with its decorations, and stays as they go. RED with such a configure taken as one
+/// without a size.
+#[test]
+fn a_single_dimension_of_a_configure_is_obeyed() {
+    let (_desktop, setup) = Desktop::new(false);
+    scripted_with(
+        "a_single_dimension_of_a_configure_is_obeyed",
+        GLOBALS,
+        on_request(setup),
+        |mut session| {
+            let window = session.shared_window();
+            let own = window.surface_size();
+            session.script(|server| {
+                server.configure_to(0, 1080, &[State::TiledTop, State::TiledBottom])
+            });
+            let [_, top, width, height] = session.query(|server| server.geometry());
+            assert_eq!([width, height], [own.width as i32, 1080]);
+            assert_eq!(window.surface_size().height as i32, 1080 + top);
+            window.set_decorations(false);
+            session.settle();
+            assert_eq!(window.surface_size(), PhysicalSize::new(own.width, 1080));
+        },
+    );
+}
+
+/// A window that picks its size keeps the surface's, and grows or shrinks by the decorations. A
+/// fullscreen one has none to show.
+#[test]
+fn another_windows_surface_keeps_its_size_as_its_decorations_go_and_come() {
+    let (_desktop, setup) = Desktop::new(false);
+    scripted_with(
+        "another_windows_surface_keeps_its_size_as_its_decorations_go_and_come",
+        GLOBALS,
+        on_request(setup),
+        |mut session| {
+            let window = session.shared_window();
+            for (size, states) in [((0, 0), &[][..]), ((1920, 1080), &[State::Fullscreen][..])] {
+                session.script(move |server| server.configure_to(size.0, size.1, states));
+                let surface = window.surface_size();
+                for shown in [false, true] {
+                    let told = session.sizes().len();
+                    window.set_decorations(shown);
+                    session.settle();
+                    assert_eq!(window.surface_size(), surface, "{states:?}, shown: {shown}");
+                    assert_eq!(session.sizes().len(), told, "{states:?}, shown: {shown}");
+                    let [.., height] = session.query(|server| server.geometry());
+                    let bare = height == surface.height as i32;
+                    assert_eq!(bare, !shown || !states.is_empty(), "{states:?}, shown: {shown}");
+                }
+            }
         },
     );
 }
