@@ -732,6 +732,9 @@ fn the_application_s_extended_styles_stay() {
         w.set_cursor_hittest(false).unwrap();
         w.set_cursor_hittest(true).unwrap();
         assert_eq!(kept(), own, "takes the cursor again");
+        let mut alpha = 0;
+        let read = unsafe { GetLayeredWindowAttributes(hwnd, ptr::null_mut(), &mut alpha, &mut 0) };
+        assert!(read != 0 && alpha == 128, "the alpha, after the cursor: {alpha}");
         w.set_visible(false);
         assert_eq!(kept(), own, "hidden");
 

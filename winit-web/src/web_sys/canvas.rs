@@ -159,7 +159,7 @@ impl Canvas {
             fullscreen::request_fullscreen(main_thread, &window, &document, &canvas, fullscreen);
         }
 
-        if attr.active {
+        if attr.active && attr.focusable {
             let _ = common.raw.focus();
         }
 

@@ -14,6 +14,7 @@ mod data_transfer;
 mod definitions;
 mod dpi;
 mod event_loop;
+mod focusable;
 mod icon;
 mod ime;
 mod keyboard;

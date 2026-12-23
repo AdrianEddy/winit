@@ -27,7 +27,7 @@ use winit_core::window::{
     WindowType,
 };
 
-use crate::{SelectedCursor, WindowAttributesWindows, bands, event_loop, util};
+use crate::{SelectedCursor, WindowAttributesWindows, bands, event_loop, focusable, util};
 
 /// Contains information about states and the window that the callback is going to use.
 #[derive(Debug)]
@@ -201,6 +201,9 @@ bitflags! {
         /// only uses the parent's coordinate frame. Used to pick the coordinate frame in
         /// `translate_outer_position`/`translate_outer_position_to_parent`.
         const ANCHORED = 1 << 23;
+
+        /// The window can't get the keyboard focus (`Window::set_focusable`).
+        const NOT_FOCUSABLE = 1 << 24;
 
         const EXCLUSIVE_FULLSCREEN_OR_MASK = WindowFlags::ALWAYS_ON_TOP.bits();
 
@@ -435,6 +438,12 @@ impl WindowFlags {
         self
     }
 
+    /// Whether winit's own calls activate the window as they show it: it was created to be
+    /// ([`WindowFlags::MARKER_ACTIVATE`]), and it can get the focus.
+    pub(crate) fn activates(self) -> bool {
+        self.contains(WindowFlags::MARKER_ACTIVATE) && !self.contains(WindowFlags::NOT_FOCUSABLE)
+    }
+
     pub fn to_window_styles(self) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
         // Required styles to properly support common window functionality like aero snap.
         let mut style = WS_CLIPSIBLINGS;
@@ -443,7 +452,7 @@ impl WindowFlags {
             style |= WS_POPUP;
             // Don't activate the popup (and thus don't deactivate the parent) when it is shown or
             // clicked, unless the caller requested activation via `WindowAttributes::active`.
-            if !self.contains(WindowFlags::MARKER_ACTIVATE) {
+            if !self.activates() {
                 style_ex |= WS_EX_NOACTIVATE;
             }
         } else {
@@ -464,6 +473,9 @@ impl WindowFlags {
             }
         };
 
+        if self.contains(WindowFlags::NOT_FOCUSABLE) {
+            style_ex |= WS_EX_NOACTIVATE;
+        }
         if self.contains(WindowFlags::VISIBLE) {
             style |= WS_VISIBLE;
         }
@@ -537,14 +549,16 @@ impl WindowFlags {
             return if level_request { apply_level(window, new, diff, lifetime) } else { None };
         }
 
+        // Before the first call that can activate the window; lifted after the last one (below).
+        if diff.contains(WindowFlags::NOT_FOCUSABLE) && new.contains(WindowFlags::NOT_FOCUSABLE) {
+            focusable::set_focusable(window, false);
+        }
+
         // Only a change of visibility shows the window: a show at every flag change would activate
         // a window marked active each time, lift its owner past unrelated windows, and wait on the
         // thread of any window of its family.
         if diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE) {
-            let flag = show_command(
-                self.contains(WindowFlags::VISIBLE),
-                new.contains(WindowFlags::MARKER_ACTIVATE),
-            );
+            let flag = show_command(self.contains(WindowFlags::VISIBLE), new.activates());
             bands::sys::show_window(window, flag);
         }
 
@@ -675,6 +689,11 @@ impl WindowFlags {
                 }
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
             }
+        }
+
+        // Only now, so that the change itself doesn't activate the window.
+        if diff.contains(WindowFlags::NOT_FOCUSABLE) && !new.contains(WindowFlags::NOT_FOCUSABLE) {
+            focusable::set_focusable(window, true);
         }
 
         // The bottom level, owed by this change or before it, after every show and the frame
@@ -862,7 +881,7 @@ pub(crate) fn live_size_type(iconic: bool, zoomed: bool) -> u32 {
 }
 
 /// The `ShowWindow` command `apply_diff` shows a visible window with: `SW_SHOW` for a window to
-/// activate (`WindowAttributes::active`); otherwise, at its first show, `SW_SHOWNOACTIVATE`
+/// activate ([`WindowFlags::activates`]); otherwise, at its first show, `SW_SHOWNOACTIVATE`
 /// ("Displays a window in its most recent size and position", not activated), and when it is
 /// visible already `SW_SHOWNA` ("Displays the window in its current size and position", not
 /// activated): `SW_SHOWNOACTIVATE`, like `SW_SHOWNORMAL`, would restore a maximized or minimized
@@ -923,14 +942,15 @@ fn apply_level(
 
 /// Whether the frame refresh of a change from `old` to `new` activates the window: when a
 /// fullscreen flag enters, entering fullscreen or switching between exclusive and borderless, on a
-/// window that is visible and to be activated ([`WindowFlags::MARKER_ACTIVATE`]). "If this flag
+/// window that is visible and to be activated ([`WindowFlags::activates`]). "If this flag
 /// [`SWP_NOACTIVATE`] is not set, the window is activated and moved to the top of either the
 /// topmost or non-topmost group", hidden or not: a hidden window is activated by its show if it is
 /// to be activated, and a window that is not is never activated.
 pub(crate) fn activates_fullscreen(old: WindowFlags, new: WindowFlags) -> bool {
     let fullscreen =
         WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN;
-    new.contains(WindowFlags::VISIBLE | WindowFlags::MARKER_ACTIVATE)
+    new.contains(WindowFlags::VISIBLE)
+        && new.activates()
         && !((new & fullscreen) - (old & fullscreen)).is_empty()
 }
 

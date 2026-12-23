@@ -142,6 +142,11 @@ name = "queued_event_in_nested_run_loop"
 harness = false
 name = "key_equivalent"
 
+# Which window has the keyboard: on the main thread too.
+[[test]]
+harness = false
+name = "focusable"
+
 [package.metadata.docs.rs]
 features = ["serde"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
