@@ -91,6 +91,8 @@ changelog entry.
 - On Wayland, fix text not being copied to some application due to missing some mime types.
 - On Wayland, fix `Window::current_monitor` panicking when another library on the
   same connection, such as an embedded browser, binds `wl_output`s of its own.
+- On Wayland, give a window that was tiled to a half or a quarter of the screen its own size back when
+  it floats again.
 - On Wayland, fix `Window::set_theme` and `Window::set_decorations` called from another thread not
   redrawing the client-side decorations of a window whose event loop is idle.
 - On Windows, fix incorrect detection of the system theme.

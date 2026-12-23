@@ -712,10 +712,15 @@ impl Server {
     /// `xdg_toplevel.configure` with `states`, leaving the size to the client, and its
     /// `xdg_surface.configure`.
     pub fn configure(&mut self, states: &[xdg_toplevel::State]) {
+        self.configure_to(0, 0, states);
+    }
+
+    /// `xdg_toplevel.configure` with a size and `states`, and its `xdg_surface.configure`.
+    pub fn configure_to(&mut self, width: i32, height: i32, states: &[xdg_toplevel::State]) {
         let serial = self.next_serial();
         let toplevel = self.toplevels.first().expect("the client's window");
         let states = states.iter().flat_map(|&state| u32::from(state).to_ne_bytes()).collect();
-        toplevel.xdg_toplevel.configure(0, 0, states);
+        toplevel.xdg_toplevel.configure(width, height, states);
         toplevel.xdg_surface.configure(serial);
     }
 

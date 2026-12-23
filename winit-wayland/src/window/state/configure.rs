@@ -190,9 +190,7 @@ impl WindowState {
         // shrink the window below the allocated area, creating visible gaps between valid
         // windows or screen edges.
         if (constrain || configure.is_resizing())
-            && !configure.is_maximized()
-            && !configure.is_fullscreen()
-            && !configure.is_tiled()
+            && stateless
             && let Some(increments) = self.resize_increments
         {
             // We use min size as a base size for the increments, similar to how X11 does it.
