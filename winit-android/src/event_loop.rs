@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{Axis, InputEvent, Keycode, MotionAction};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -16,7 +16,7 @@ use winit_core::cursor::{Cursor, CustomCursor, CustomCursorSource};
 use winit_core::error::{
     CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, RequestError,
 };
-use winit_core::event::{self, DeviceId, StartCause, SurfaceSizeWriter};
+use winit_core::event::{self, StartCause, SurfaceSizeWriter};
 use winit_core::event_loop::pump_events::PumpStatus;
 use winit_core::event_loop::{
     ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents, EventLoopProvider,
@@ -30,6 +30,7 @@ use winit_core::window::{
     WindowLevel,
 };
 
+use crate::keyboard::{self, Keyboard};
 use crate::keycodes;
 use crate::pointer::{Pointers, Sample};
 
@@ -115,7 +116,7 @@ pub struct EventLoop {
     cause: StartCause,
     pointers: Pointers,
     ignore_volume_keys: bool,
-    combining_accent: Option<char>,
+    keyboard: Keyboard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -175,7 +176,7 @@ impl EventLoop {
             pending_redraw: false,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
-            combining_accent: None,
+            keyboard: Keyboard::default(),
         })
     }
 
@@ -222,6 +223,9 @@ impl EventLoop {
                 },
                 MainEvent::LostFocus => {
                     HAS_FOCUS.store(false, Ordering::Relaxed);
+                    self.keyboard.focus_lost(&mut |event| {
+                        app.window_event(&self.window_target, GLOBAL_WINDOW, event)
+                    });
                     let event = event::WindowEvent::Focused(false);
                     app.window_event(&self.window_target, GLOBAL_WINDOW, event);
                 },
@@ -346,6 +350,10 @@ impl EventLoop {
         match event {
             InputEvent::MotionEvent(motion_event) => {
                 let action = motion_event.action();
+                let canceled = motion_event.flags().0 & FLAG_CANCELED != 0;
+                self.keyboard.motion(action, canceled, motion_event.meta_state(), &mut |event| {
+                    app.window_event(&self.window_target, GLOBAL_WINDOW, event)
+                });
                 // This tells of every pointer that is down, the others of one.
                 let pointers = match action {
                     MotionAction::Move => 0..motion_event.pointer_count(),
@@ -370,7 +378,7 @@ impl EventLoop {
                             pointer.axis_value(Axis::Hscroll),
                             pointer.axis_value(Axis::Vscroll),
                         ),
-                        canceled: motion_event.flags().0 & FLAG_CANCELED != 0,
+                        canceled,
                     };
                     self.pointers.handle(action, &sample, Instant::now(), &mut |event| {
                         app.window_event(&self.window_target, GLOBAL_WINDOW, event)
@@ -389,41 +397,17 @@ impl EventLoop {
                         input_status = InputStatus::Unhandled
                     },
                     keycode => {
-                        let state = match key.action() {
-                            KeyAction::Down => event::ElementState::Pressed,
-                            KeyAction::Up => event::ElementState::Released,
-                            _ => event::ElementState::Released,
+                        let sample = keyboard::Sample {
+                            device: key.device_id(),
+                            action: key.action(),
+                            keycode,
+                            meta: key.meta_state(),
+                            repeat: key.repeat_count() > 0,
                         };
-
-                        let key_char = keycodes::character_map_and_combine_key(
-                            android_app,
-                            key,
-                            &mut self.combining_accent,
-                        );
-
-                        let logical_key = keycodes::to_logical(key_char, keycode);
-                        let text = if state == event::ElementState::Pressed {
-                            logical_key.to_text().map(smol_str::SmolStr::new)
-                        } else {
-                            None
-                        };
-
-                        let event = event::WindowEvent::KeyboardInput {
-                            device_id: Some(DeviceId::from_raw(key.device_id() as i64)),
-                            event: event::KeyEvent {
-                                state,
-                                physical_key: keycodes::to_physical_key(keycode),
-                                logical_key,
-                                location: keycodes::to_location(keycode),
-                                repeat: key.repeat_count() > 0,
-                                text: text.clone(),
-                                text_with_all_modifiers: text,
-                                key_without_modifiers: keycodes::to_logical(key_char, keycode),
-                            },
-                            is_synthetic: false,
-                        };
-
-                        app.window_event(&self.window_target, GLOBAL_WINDOW, event);
+                        let map = keycodes::key_map(android_app, sample.device);
+                        self.keyboard.key(&sample, &map, &mut |event| {
+                            app.window_event(&self.window_target, GLOBAL_WINDOW, event)
+                        });
                     },
                 }
             },

@@ -1004,7 +1004,6 @@ pub struct KeyEvent {
     ///
     /// ## Platform-specific
     ///
-    /// - **Android:** Unimplemented, this field is always the same value as `logical_key`.
     /// - **iOS:** Unimplemented, this field is always the same value as `logical_key`.
     /// - **Web:** Unsupported, this field is always the same value as `logical_key`.
     pub key_without_modifiers: keyboard::Key,

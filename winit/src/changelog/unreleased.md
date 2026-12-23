@@ -111,3 +111,9 @@ changelog entry.
   they leave when the next one starts, or when the window goes.
 - On Android, fix `EventLoopProxy::wake_up` failing to wake the event loop
   while the application is paused or before its first `onResume`.
+- On Android, send `WindowEvent::ModifiersChanged`: a hardware keyboard's Shift, Ctrl, Alt and Meta
+  were never told. Right Alt is AltGr where the layout has characters under it.
+- On Android, name a key that is pressed with Ctrl, Alt or Meta by the keyboard's layout instead of
+  a US one, without text, and `KeyEvent::key_without_modifiers` without Shift too.
+- On Android, report Tab and Enter as named keys, and the keypad without Num Lock as the arrows, Home,
+  End and so on.
