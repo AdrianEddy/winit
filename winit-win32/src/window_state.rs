@@ -6,16 +6,17 @@ use dpi::{PhysicalPosition, PhysicalSize, Size};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, MF_BYCOMMAND, MF_DISABLED,
-    MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
+    AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetLayeredWindowAttributes,
+    GetMenu, GetSystemMenu, GetWindowLongW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    LWA_ALPHA, LWA_COLORKEY, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongW,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 use winit_core::error::NotSupportedError;
 use winit_core::icon::Icon;
@@ -638,12 +639,15 @@ impl WindowFlags {
                     if gone() {
                         return level;
                     }
-                    #[cfg(test)]
-                    bands::trace::native("extended style", window);
-                    SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
-                    if gone() {
-                        return level;
-                    }
+                }
+                // Also of a minimized window: its restore writes no style.
+                #[cfg(test)]
+                bands::trace::native("extended style", window);
+                let live = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+                let style_ex = extended_style(live, style_ex, has_alpha(window));
+                SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
+                if gone() {
+                    return level;
                 }
 
                 let mut flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
@@ -737,6 +741,43 @@ impl WindowFlags {
             InvalidateRgn(hwnd, ptr::null_mut(), false.into());
         }
     }
+}
+
+/// The extended style to write to a window that has `live`, for flags whose styles are `flags`
+/// ([`WindowFlags::to_window_styles`]). The styles that winit's flags stand for follow the flags;
+/// every other one is the application's, set on the window itself, and stays: `WS_EX_TOOLWINDOW`,
+/// say.
+///
+/// `WS_EX_LAYERED` can be either's. The application sets it to give the window an alpha
+/// ([`has_alpha`]), and winit sets it with `WS_EX_TRANSPARENT` for a window that ignores the
+/// cursor. It is taken away with `WS_EX_TRANSPARENT` from a window without an alpha, and stays
+/// otherwise.
+fn extended_style(
+    live: WINDOW_EX_STYLE,
+    flags: WINDOW_EX_STYLE,
+    has_alpha: bool,
+) -> WINDOW_EX_STYLE {
+    let mut of_flags = WS_EX_WINDOWEDGE
+        | WS_EX_ACCEPTFILES
+        | WS_EX_NOACTIVATE
+        | WS_EX_APPWINDOW
+        | WS_EX_NOREDIRECTIONBITMAP
+        | WS_EX_TRANSPARENT
+        | WS_EX_TOPMOST;
+    if live & WS_EX_TRANSPARENT != 0 && !has_alpha {
+        of_flags |= WS_EX_LAYERED;
+    }
+    live & !of_flags | flags
+}
+
+/// Whether the application gave the window an alpha or a color key (`SetLayeredWindowAttributes`).
+/// The full alpha counts for none: Windows reports it, or no attribute at all, for a shown layered
+/// window that was never given one.
+fn has_alpha(window: HWND) -> bool {
+    let (mut alpha, mut given) = (0, 0);
+    let read =
+        unsafe { GetLayeredWindowAttributes(window, ptr::null_mut(), &mut alpha, &mut given) };
+    read != 0 && (given & LWA_COLORKEY != 0 || given & LWA_ALPHA != 0 && alpha < u8::MAX)
 }
 
 impl CursorFlags {
