@@ -161,9 +161,12 @@ impl WindowCommon {
     /// Only meaningful for a top-level surface.
     #[inline]
     pub(crate) fn set_decorations(&self, decorate: bool) {
-        let changed = self.state.lock().unwrap().set_decorate(decorate);
+        let change = self.state.lock().unwrap().set_decorate(decorate);
+        if change.resized {
+            self.handles.window_requests.resized.store(true, Ordering::Relaxed);
+        }
         // As for a theme: the frame is drawn in the event loop's per-window refresh.
-        if changed {
+        if change.redraw || change.resized {
             self.handles.event_loop_awakener.ping();
         }
     }
