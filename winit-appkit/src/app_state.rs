@@ -362,6 +362,20 @@ impl AppState {
         }
     }
 
+    /// The application's answer to a question that AppKit needs answered at once. `None` while it
+    /// handles another event, or where it is gone.
+    #[track_caller]
+    pub fn ask_handler<T>(
+        self: &Rc<Self>,
+        question: impl FnOnce(&mut dyn ApplicationHandler, &ActiveEventLoop) -> T,
+    ) -> Option<T> {
+        let mut answer = None;
+        if self.event_handler.ready() {
+            self.with_handler(|app, event_loop| answer = Some(question(app, event_loop)));
+        }
+        answer
+    }
+
     #[track_caller]
     fn with_handler(
         self: &Rc<Self>,
