@@ -196,9 +196,7 @@ impl WindowState {
                 if last.is_resizing()
         );
         if (constrain || configure.is_resizing() || was_resizing)
-            && !configure.is_maximized()
-            && !configure.is_fullscreen()
-            && !configure.is_tiled()
+            && stateless
             && let Some(increments) = self.resize_increments
         {
             // We use min size as a base size for the increments, similar to how X11 does it.

@@ -3,6 +3,7 @@
 
 mod compositor;
 
+use dpi::PhysicalSize;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::State;
 use winit_core::window::WindowState;
 
@@ -43,5 +44,25 @@ fn a_turn_reports_the_state_it_ends_in() {
             server.configure(&[State::Maximized]);
         });
         assert_eq!(states(&log), [WindowState::MAXIMIZED]);
+    });
+}
+
+const HALF: &[State] = &[State::TiledLeft, State::TiledTop, State::TiledBottom];
+const QUARTER: &[State] = &[State::TiledRight, State::TiledTop];
+
+/// A window that was tiled at some of its edges, a half or a quarter of the screen, has its own
+/// size back as it floats again. RED with only a window that is tiled at all four edges taken as
+/// tiled.
+#[test]
+fn a_window_tiled_at_some_edges_gets_its_size_back() {
+    scripted("a_window_tiled_at_some_edges_gets_its_size_back", GLOBALS, |mut session| {
+        let window = session.shared_window();
+        let floating = window.surface_size();
+        for (height, states) in [(1080, HALF), (540, QUARTER)] {
+            session.script(move |server| server.configure_to(960, height, states));
+            assert_eq!(window.surface_size(), PhysicalSize::new(960, height as u32), "{states:?}");
+            session.script(|server| server.configure(&[]));
+            assert_eq!(window.surface_size(), floating, "after {states:?}");
+        }
     });
 }
