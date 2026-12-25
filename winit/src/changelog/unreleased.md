@@ -158,3 +158,10 @@ changelog entry.
   and in `Window::set_fullscreen` when it has or when it refuses the video mode. A borderless
   fullscreen on a monitor that is gone takes the one that the window is on, and after an exclusive
   one that failed the window is what it was before, and `Window::fullscreen` says so.
+- On macOS, fix a panic when a display is unplugged or goes to sleep while the monitors are listed or
+  `MonitorHandle::current_video_mode` is read, while a window moves with no screen connected, and in
+  `Window::set_fullscreen` and `WindowExtMacOS::set_simple_fullscreen`. A borderless fullscreen on a
+  monitor that is gone takes the one that the window is on, and an exclusive one that fails leaves the
+  window and the display as they were; it left the display captured where it lacked the video mode.
+- On macOS, `MonitorHandle::name`, `position` and `current_video_mode` are `None` for a monitor that is
+  gone. They were the main display's.

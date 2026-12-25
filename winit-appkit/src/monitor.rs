@@ -113,8 +113,13 @@ impl MonitorHandle {
         u128::from_ne_bytes(self.0.uuid_bytes().into())
     }
 
-    fn display_id(&self) -> CGDirectDisplayID {
-        unsafe { ffi::CGDisplayGetDisplayIDFromUUID(&self.0) }
+    /// The monitor's display. `None` for a monitor that is gone: CoreGraphics answers for the null
+    /// display then, which its other functions take for the main one.
+    pub(crate) fn display_id(&self) -> Option<CGDirectDisplayID> {
+        match unsafe { ffi::CGDisplayGetDisplayIDFromUUID(&self.0) } {
+            0 => None,
+            display_id => Some(display_id),
+        }
     }
 
     #[track_caller]
@@ -134,16 +139,17 @@ impl MonitorHandle {
     }
 
     fn refresh_rate_millihertz(&self) -> Option<NonZeroU32> {
-        let current_display_mode =
-            NativeDisplayMode(CGDisplayCopyDisplayMode(self.display_id()).unwrap());
-        refresh_rate_millihertz(self.display_id(), &current_display_mode)
+        let display_id = self.display_id()?;
+        let current_display_mode = NativeDisplayMode(CGDisplayCopyDisplayMode(display_id)?);
+        refresh_rate_millihertz(display_id, &current_display_mode)
     }
 
     pub fn video_mode_handles(&self) -> impl Iterator<Item = VideoModeHandle> + 'static {
         let refresh_rate_millihertz = self.refresh_rate_millihertz();
         let monitor = self.clone();
 
-        let array = unsafe { CGDisplayCopyAllDisplayModes(self.display_id(), None) };
+        let array =
+            self.display_id().and_then(|id| unsafe { CGDisplayCopyAllDisplayModes(id, None) });
         let modes = if let Some(array) = array {
             // SAFETY: `CGDisplayCopyAllDisplayModes` is documented to return an array of
             // display modes.
@@ -190,7 +196,7 @@ impl MonitorHandle {
     pub(crate) fn ns_screen(&self, mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
         let uuid = self.uuid();
         NSScreen::screens(mtm).into_iter().find(|screen| {
-            let other_native_id = get_display_id(screen);
+            let Some(other_native_id) = get_display_id(screen) else { return false };
             if let Some(other) = MonitorHandle::new(other_native_id) {
                 uuid == other.uuid()
             } else {
@@ -209,14 +215,14 @@ impl MonitorHandleProvider for MonitorHandle {
     }
 
     fn native_id(&self) -> u64 {
-        self.display_id() as _
+        self.display_id().unwrap_or(0) as _
     }
 
     // TODO: Be smarter about this:
     //
     // <https://github.com/glfw/glfw/blob/57cbded0760a50b9039ee0cb3f3c14f60145567c/src/cocoa_monitor.m#L44-L126>
     fn name(&self) -> Option<std::borrow::Cow<'_, str>> {
-        let screen_num = CGDisplayModelNumber(self.display_id());
+        let screen_num = CGDisplayModelNumber(self.display_id()?);
         Some(format!("Monitor #{screen_num}").into())
     }
 
@@ -224,7 +230,7 @@ impl MonitorHandleProvider for MonitorHandle {
         // This is already in screen coordinates. If we were using `NSScreen`,
         // then a conversion would've been needed:
         // flip_window_screen_coordinates(self.ns_screen(mtm)?.frame())
-        let bounds = CGDisplayBounds(self.display_id());
+        let bounds = CGDisplayBounds(self.display_id()?);
         let position = LogicalPosition::new(bounds.origin.x, bounds.origin.y);
         Some(position.to_physical(self.scale_factor()))
     }
@@ -239,8 +245,9 @@ impl MonitorHandleProvider for MonitorHandle {
     }
 
     fn current_video_mode(&self) -> Option<VideoMode> {
-        let mode = NativeDisplayMode(CGDisplayCopyDisplayMode(self.display_id()).unwrap());
-        let refresh_rate_millihertz = refresh_rate_millihertz(self.display_id(), &mode);
+        let display_id = self.display_id()?;
+        let mode = NativeDisplayMode(CGDisplayCopyDisplayMode(display_id)?);
+        let refresh_rate_millihertz = refresh_rate_millihertz(display_id, &mode);
         Some(VideoModeHandle::new(self.clone(), mode, refresh_rate_millihertz).mode)
     }
 
@@ -267,17 +274,13 @@ pub fn available_monitors() -> VecDeque<MonitorHandle> {
         return VecDeque::with_capacity(0);
     }
 
-    let mut monitors = VecDeque::with_capacity(displays.len());
-    for display in displays {
-        // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
-        monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
-    }
-    monitors
+    // A display can go between the list and this, and then it has no UUID.
+    displays.into_iter().filter_map(MonitorHandle::new).collect()
 }
 
-pub fn primary_monitor() -> MonitorHandle {
-    // Display ID just fetched from `CGMainDisplayID`, should be fine to unwrap.
-    MonitorHandle::new(CGMainDisplayID()).expect("invalid display ID")
+/// The monitor of the main display. `None` while no display is connected.
+pub fn primary_monitor() -> Option<MonitorHandle> {
+    MonitorHandle::new(CGMainDisplayID())
 }
 
 impl fmt::Debug for MonitorHandle {
@@ -292,7 +295,9 @@ impl fmt::Debug for MonitorHandle {
     }
 }
 
-pub(crate) fn get_display_id(screen: &NSScreen) -> u32 {
+/// The display of the screen. `None` for a screen whose description names none, as one whose
+/// display is gone.
+pub(crate) fn get_display_id(screen: &NSScreen) -> Option<u32> {
     let key = ns_string!("NSScreenNumber");
 
     objc2::rc::autoreleasepool(|_| {
@@ -300,16 +305,11 @@ pub(crate) fn get_display_id(screen: &NSScreen) -> u32 {
 
         // Retrieve the CGDirectDisplayID associated with this screen
         //
-        // The value from @"NSScreenNumber" in deviceDescription is guaranteed
-        // to be an NSNumber. See documentation for details:
+        // The value from @"NSScreenNumber" in deviceDescription is an NSNumber. See documentation
+        // for details:
         // <https://developer.apple.com/documentation/appkit/nsscreen/1388360-devicedescription?language=objc>
-        let obj = device_description
-            .objectForKey(key)
-            .expect("failed getting screen display id from device description")
-            .downcast::<NSNumber>()
-            .expect("NSScreenNumber must be NSNumber");
-
-        obj.as_u32()
+        let number = device_description.objectForKey(key)?.downcast::<NSNumber>().ok()?;
+        Some(number.as_u32())
     })
 }
 
@@ -376,8 +376,8 @@ mod tests {
         assert_eq!(handle_a.display_id(), handle_b.display_id());
         assert_eq!(handle_a.uuid(), handle_b.uuid());
 
-        let handle_a = primary_monitor();
-        let handle_b = primary_monitor();
+        let handle_a = primary_monitor().unwrap();
+        let handle_b = primary_monitor().unwrap();
         assert_eq!(handle_a, handle_b);
         assert_eq!(handle_a.display_id(), handle_b.display_id());
         assert_eq!(handle_a.uuid(), handle_b.uuid());
@@ -401,8 +401,8 @@ mod tests {
         assert!(MonitorHandle::new(10000).is_none());
     }
 
-    /// Test that calling `CGDisplayGetDisplayIDFromUUID` on an invalid UUID returns an invalid
-    /// display ID.
+    /// Test that a handle whose UUID names no display, as that of a monitor that was unplugged, has
+    /// nothing to read, and not what the main display has.
     #[test]
     fn invalid_monitor_handle() {
         // `CGMainDisplayID` must be called to avoid:
@@ -413,6 +413,10 @@ mod tests {
         let _ = CGMainDisplayID();
 
         let handle = MonitorHandle(CFUUID::new(None).unwrap());
-        assert_eq!(handle.display_id(), 0);
+        assert_eq!(handle.display_id(), None);
+        assert_eq!(handle.name(), None);
+        assert_eq!(handle.position(), None);
+        assert_eq!(handle.current_video_mode(), None);
+        assert_eq!(handle.video_modes().count(), 0);
     }
 }

@@ -35,11 +35,12 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::{
-    CGAcquireDisplayFadeReservation, CGAssociateMouseAndMouseCursorPosition, CGDisplayCapture,
-    CGDisplayFade, CGDisplayRelease, CGDisplaySetDisplayMode, CGReleaseDisplayFadeReservation,
-    CGRestorePermanentDisplayConfiguration, CGShieldingWindowLevel, CGWarpMouseCursorPosition,
-    kCGDisplayBlendNormal, kCGDisplayBlendSolidColor, kCGDisplayFadeReservationInvalidToken,
-    kCGFloatingWindowLevel, kCGNormalWindowLevel,
+    CGAcquireDisplayFadeReservation, CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID,
+    CGDisplayCapture, CGDisplayFade, CGDisplayRelease, CGDisplaySetDisplayMode,
+    CGReleaseDisplayFadeReservation, CGRestorePermanentDisplayConfiguration,
+    CGShieldingWindowLevel, CGWarpMouseCursorPosition, kCGDisplayBlendNormal,
+    kCGDisplayBlendSolidColor, kCGDisplayFadeReservationInvalidToken, kCGFloatingWindowLevel,
+    kCGNormalWindowLevel,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSEdgeInsets, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
@@ -57,7 +58,7 @@ use winit_core::data_transfer::DataTransferId;
 use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
 use winit_core::event::{SurfaceSizeWriter, WindowEvent};
 use winit_core::icon::Icon;
-use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
+use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest, ImeRequestError, ResizeDirection, Theme,
     UserAttentionType, WindowAttributes, WindowButtons, WindowId, WindowLevel, WindowPositioner,
@@ -172,9 +173,9 @@ define_class!(
         /// `isZoomed` answers for every resizable window, borderless ones included, with no change
         /// to the window: `is_zoomed` reads it on every move and resize.
         #[unsafe(method(windowWillUseStandardFrame:defaultFrame:))]
-        fn window_will_use_standard_frame(&self, _: &NSWindow, _default_frame: NSRect) -> NSRect {
+        fn window_will_use_standard_frame(&self, _: &NSWindow, default_frame: NSRect) -> NSRect {
             let _entered = debug_span!("windowWillUseStandardFrame:defaultFrame:").entered();
-            self.maximized_frame()
+            self.maximized_frame().unwrap_or(default_frame)
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -740,10 +741,13 @@ fn new_window(
 ) -> Option<(Retained<NSWindow>, Retained<WinitView>)> {
     autoreleasepool(|_| {
         let screen = match attrs.fullscreen.clone() {
-            Some(Fullscreen::Borderless(Some(monitor)))
-            | Some(Fullscreen::Exclusive(monitor, _)) => {
+            Some(Fullscreen::Borderless(Some(monitor))) => {
                 let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
                 monitor.ns_screen(mtm).or_else(|| NSScreen::mainScreen(mtm))
+            },
+            // One on a monitor that is gone is refused by `set_fullscreen`: an ordinary window.
+            Some(Fullscreen::Exclusive(monitor, _)) => {
+                monitor.cast_ref::<MonitorHandle>().unwrap().ns_screen(mtm)
             },
             Some(Fullscreen::Borderless(None)) => NSScreen::mainScreen(mtm),
             Some(_) => NSScreen::mainScreen(mtm),
@@ -1900,18 +1904,24 @@ impl WindowDelegate {
             window.styleMask().contains(NSWindowStyleMask::Resizable),
             || window.isZoomed(),
             maximize_frame(window.frame()),
-            maximize_frame(self.maximized_frame()),
+            self.maximized_frame().map(maximize_frame),
         )
+    }
+
+    /// The screen the window is on, the main screen while it is on none. `None` while no screen is
+    /// connected.
+    fn screen_or_main(&self) -> Option<Retained<NSScreen>> {
+        let mtm = MainThreadMarker::from(self);
+        self.window().screen().or_else(|| NSScreen::mainScreen(mtm))
     }
 
     /// The frame a maximize gives the window: its screen's visible frame, the screen without the
     /// menu bar and the Dock (`NSScreen.visibleFrame`), the main screen's while the window is on
-    /// none. One frame for the standard frame a resizable window's zoom uses, the frame
-    /// `set_maximized` gives a window that is not resizable, and the comparison `is_zoomed` makes.
-    fn maximized_frame(&self) -> NSRect {
-        let mtm = MainThreadMarker::from(self);
-        let screen = self.window().screen().or_else(|| NSScreen::mainScreen(mtm));
-        screen.expect("no screen found").visibleFrame()
+    /// none, and `None` while no screen is connected. One frame for the standard frame a resizable
+    /// window's zoom uses, the frame `set_maximized` gives a window that is not resizable, and the
+    /// comparison `is_zoomed` makes.
+    fn maximized_frame(&self) -> Option<NSRect> {
+        Some(self.screen_or_main()?.visibleFrame())
     }
 
     fn saved_style(&self) -> NSWindowStyleMask {
@@ -1980,6 +1990,17 @@ impl WindowDelegate {
             return;
         };
 
+        // The frame to take. With no screen connected there is none to maximize to.
+        let new_rect = if maximized {
+            self.maximized_frame()
+        } else {
+            Some(self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME))
+        };
+        let Some(new_rect) = new_rect else {
+            warn!("no screen to maximize the window on");
+            return;
+        };
+
         // Save the standard frame sized if it is not zoomed
         if !is_zoomed {
             self.ivars().standard_frame.set(Some(self.window().frame()));
@@ -1998,11 +2019,6 @@ impl WindowDelegate {
         } else {
             // if it's not resizable, we set the frame directly: the maximized frame, which
             // `is_zoomed` compares the window's frame with
-            let new_rect = if maximized {
-                self.maximized_frame()
-            } else {
-                self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
-            };
             self.window().setFrame_display(new_rect, false);
         }
     }
@@ -2059,32 +2075,50 @@ impl WindowDelegate {
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
 
+        // The monitor asked for can be gone by now. A borderless window then takes the monitor it
+        // is on, as if none was asked for.
+        let asked_screen = match &fullscreen {
+            Some(Fullscreen::Borderless(Some(monitor)) | Fullscreen::Exclusive(monitor, _)) => {
+                monitor.cast_ref::<MonitorHandle>().unwrap().ns_screen(mtm)
+            },
+            _ => None,
+        };
+        let fullscreen = match fullscreen {
+            Some(Fullscreen::Borderless(Some(_))) if asked_screen.is_none() => {
+                Some(Fullscreen::Borderless(None))
+            },
+            fullscreen => fullscreen,
+        };
+
         // If the fullscreen is on a different monitor, we must move the window
         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
         // does not take a screen parameter, but uses the current screen)
+        let mut video_mode = None;
+        let old_origin = self.window().frame().origin;
         if let Some(ref fullscreen) = fullscreen {
+            let old_screen = self.window().screen();
             let new_screen = match fullscreen {
-                Fullscreen::Borderless(Some(monitor)) | Fullscreen::Exclusive(monitor, _) => {
+                Fullscreen::Exclusive(monitor, mode) => {
                     let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
-                    monitor.ns_screen(mtm)
+                    video_mode = monitor.video_mode_handles().find(|handle| &handle.mode == mode);
+                    asked_screen.filter(|_| video_mode.is_some())
                 },
-                _ => {
-                    if let Some(monitor) = self.current_monitor_inner() {
-                        monitor.ns_screen(mtm)
-                    } else {
-                        return;
-                    }
-                },
-            }
-            .unwrap();
+                _ => asked_screen.or_else(|| self.screen_or_main()),
+            };
+            let Some(new_screen) = new_screen else {
+                warn!("no screen, or none in that video mode, to make the window fullscreen on");
+                self.ivars().initial_fullscreen.set(false);
+                return;
+            };
 
-            let old_screen = self.window().screen().unwrap();
-            if old_screen != new_screen {
+            if old_screen.as_ref() != Some(&new_screen) {
                 self.window().setFrameOrigin(new_screen.frame().origin);
             }
         }
 
-        if let Some(Fullscreen::Exclusive(ref monitor, ref video_mode)) = fullscreen {
+        if let (Some(Fullscreen::Exclusive(monitor, _)), Some(video_mode)) =
+            (&fullscreen, &video_mode)
+        {
             // Note: `enterFullScreenMode:withOptions:` seems to do the exact
             // same thing as we're doing here (captures the display, sets the
             // video mode, and hides the menu bar and dock), with the exception
@@ -2096,8 +2130,6 @@ impl WindowDelegate {
             // this function seem to just pass in "YES" for the display mode
             // parameter, which is not consistent with the docs saying that it
             // takes a `NSDictionary`..
-
-            let display_id = monitor.native_id() as _;
 
             let mut fade_token = kCGDisplayFadeReservationInvalidToken;
 
@@ -2120,19 +2152,13 @@ impl WindowDelegate {
                 );
             }
 
-            cgerr(CGDisplayCapture(display_id)).unwrap();
-
-            let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
-            let video_mode =
-                match monitor.video_mode_handles().find(|mode| &mode.mode == video_mode) {
-                    Some(video_mode) => video_mode,
-                    None => return,
-                };
-
-            cgerr(unsafe {
-                CGDisplaySetDisplayMode(display_id, Some(&video_mode.native_mode.0), None)
-            })
-            .expect("failed to set video mode");
+            // The display can go at any time, and answers with an error then.
+            let display_id = monitor.cast_ref::<MonitorHandle>().unwrap().display_id();
+            let captured = display_id.filter(|id| cgerr(CGDisplayCapture(*id)).is_ok());
+            let is_set = captured.is_some_and(|id| {
+                let mode = Some(&*video_mode.native_mode.0);
+                cgerr(unsafe { CGDisplaySetDisplayMode(id, mode, None) }).is_ok()
+            });
 
             // After the display has been configured, fade back in
             // asynchronously
@@ -2148,6 +2174,21 @@ impl WindowDelegate {
                     false,
                 );
                 CGReleaseDisplayFadeReservation(fade_token);
+            }
+
+            if !is_set {
+                warn!("no exclusive fullscreen, the display's mode can't be set");
+                // An exclusive fullscreen that the window is in already keeps its display.
+                let is_in_use = matches!(
+                    &old_fullscreen,
+                    Some(Fullscreen::Exclusive(old_monitor, _)) if old_monitor == monitor
+                );
+                if let Some(display_id) = captured.filter(|_| !is_in_use) {
+                    release_display(display_id);
+                }
+                self.window().setFrameOrigin(old_origin);
+                self.ivars().initial_fullscreen.set(false);
+                return;
             }
         }
 
@@ -2375,7 +2416,7 @@ impl WindowDelegate {
     #[inline]
     // Allow directly accessing the current monitor internally without unwrapping.
     pub(crate) fn current_monitor_inner(&self) -> Option<MonitorHandle> {
-        let display_id = get_display_id(&*self.window().screen()?);
+        let display_id = get_display_id(&*self.window().screen()?)?;
         if let Some(monitor) = MonitorHandle::new(display_id) {
             Some(monitor)
         } else {
@@ -2398,8 +2439,7 @@ impl WindowDelegate {
 
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let monitor = monitor::primary_monitor();
-        Some(monitor)
+        monitor::primary_monitor()
     }
 
     #[inline]
@@ -2462,14 +2502,19 @@ impl WindowDelegate {
     }
 }
 
+fn release_display(display_id: CGDirectDisplayID) {
+    if let Err(error) = cgerr(CGDisplayRelease(display_id)) {
+        warn!(?error, "the display of an exclusive fullscreen was not released");
+    }
+}
+
 fn restore_and_release_display(monitor: &MonitorHandle) {
-    let available_monitors = monitor::available_monitors();
-    if available_monitors.contains(monitor) {
+    if let Some(display_id) = monitor.display_id() {
         CGRestorePermanentDisplayConfiguration();
-        cgerr(CGDisplayRelease(monitor.native_id() as _)).unwrap();
+        release_display(display_id);
     } else {
         warn!(
-            monitor = monitor.name().map(|name| name.to_string()),
+            ?monitor,
             "Tried to restore exclusive fullscreen on a monitor that is no longer available"
         );
     }
@@ -2528,6 +2573,11 @@ impl WindowExtMacOS for WindowDelegate {
         }
 
         if fullscreen {
+            let Some(screen) = self.screen_or_main() else {
+                warn!("no screen to make the window fullscreen on");
+                return false;
+            };
+
             // Remember the original window's settings
             // Exclude title bar
             self.ivars()
@@ -2553,7 +2603,6 @@ impl WindowExtMacOS for WindowDelegate {
             self.toggle_style_mask(NSWindowStyleMask::Titled, false);
 
             // Set the window frame to the screen frame size
-            let screen = self.window().screen().expect("expected screen to be available");
             self.window().setFrame_display(screen.frame(), true);
 
             // Configure the safe area rectangle, to ensure that we don't obscure the notch.

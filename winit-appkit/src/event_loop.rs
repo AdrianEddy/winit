@@ -114,8 +114,7 @@ impl RootActiveEventLoop for ActiveEventLoop {
     }
 
     fn primary_monitor(&self) -> Option<winit_core::monitor::MonitorHandle> {
-        let monitor = monitor::primary_monitor();
-        Some(CoreMonitorHandle(Arc::new(monitor)))
+        Some(CoreMonitorHandle(Arc::new(monitor::primary_monitor()?)))
     }
 
     fn listen_device_events(&self, _allowed: DeviceEvents) {}
