@@ -45,6 +45,8 @@ pub(crate) struct Sample {
     pub keycode: Keycode,
     pub meta: MetaState,
     pub repeat: bool,
+    /// Android takes the key back: the window loses the focus, or the keyboard is gone.
+    pub canceled: bool,
 }
 
 type Emit<'a> = &'a mut dyn FnMut(WindowEvent);
@@ -64,7 +66,7 @@ pub(crate) struct Keyboard {
 
 impl Keyboard {
     pub(crate) fn key(&mut self, sample: &Sample, map: &dyn KeyMap, emit: Emit<'_>) {
-        let Sample { time, device, action, keycode, meta, repeat } = *sample;
+        let Sample { time, device, action, keycode, meta, repeat, canceled } = *sample;
         let pressed = action == KeyAction::Down;
 
         // A release that Android makes when the focus goes names the modifiers of the press, and
@@ -140,7 +142,7 @@ impl Keyboard {
                 text_with_all_modifiers: text,
                 key_without_modifiers: name(plain),
             },
-            is_synthetic: false,
+            is_synthetic: canceled,
         });
     }
 
