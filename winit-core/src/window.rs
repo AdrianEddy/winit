@@ -1316,6 +1316,9 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
 
     /// Set the window's fullscreen state.
     ///
+    /// On Windows and macOS, [`Fullscreen::Borderless`] on a monitor that is gone takes the monitor
+    /// that the window is on, and [`Fullscreen::Exclusive`] on one does nothing.
+    ///
     /// ## Platform-specific
     ///
     /// - **macOS:** [`Fullscreen::Exclusive`] provides true exclusive mode with a video mode
@@ -1328,7 +1331,8 @@ pub trait Window: Any + Send + Sync + fmt::Debug {
     ///   on macOS. See `WindowExtMacOs::set_simple_fullscreen` if
     ///   separate spaces are not preferred.
     ///
-    ///   The dock and the menu bar are disabled in exclusive fullscreen mode.
+    ///   The dock and the menu bar are disabled in exclusive fullscreen mode. A request for it in a
+    ///   video mode that its monitor doesn't list does nothing.
     /// - **Orbital / Wayland:** Does not support exclusive fullscreen mode and will no-op a
     ///   request.
     /// - **Windows:** Screen saver is disabled in fullscreen mode. A [`Fullscreen::Exclusive`]

@@ -26,14 +26,15 @@ pub struct Frame {
 /// A resizable window is maximized by the window system's own zoom, so the answer is the window
 /// system's (`zoomed`). A window that is not resizable is maximized by setting its frame to
 /// `maximized_frame`, so it is maximized while its frame is exactly that frame: the one the backend
-/// set, unchanged.
+/// set, unchanged. With no screen connected there is no such frame, and no such window is
+/// maximized.
 pub fn is_maximized(
     resizable: bool,
     zoomed: impl FnOnce() -> bool,
     frame: Frame,
-    maximized_frame: Frame,
+    maximized_frame: Option<Frame>,
 ) -> bool {
-    if resizable { zoomed() } else { frame == maximized_frame }
+    if resizable { zoomed() } else { Some(frame) == maximized_frame }
 }
 
 #[cfg(test)]
@@ -49,7 +50,7 @@ mod tests {
 
     #[test]
     fn a_window_that_is_not_resizable_is_maximized_while_its_frame_is_the_maximized_frame() {
-        assert!(is_maximized(false, not_asked, VISIBLE, VISIBLE));
+        assert!(is_maximized(false, not_asked, VISIBLE, Some(VISIBLE)));
         for frame in [
             Frame { x: 10.0, ..VISIBLE },
             Frame { y: 10.0, ..VISIBLE },
@@ -57,14 +58,20 @@ mod tests {
             Frame { height: 874.0, ..VISIBLE },
             Frame { x: 200.0, y: 150.0, width: 720.0, height: 480.0 },
         ] {
-            assert!(!is_maximized(false, not_asked, frame, VISIBLE), "{frame:?} is not it");
+            assert!(!is_maximized(false, not_asked, frame, Some(VISIBLE)), "{frame:?} is not it");
         }
+    }
+
+    #[test]
+    fn with_no_screen_a_window_that_is_not_resizable_is_not_maximized() {
+        assert!(!is_maximized(false, not_asked, VISIBLE, None));
+        assert!(is_maximized(true, || true, VISIBLE, None), "a resizable one as AppKit answers");
     }
 
     #[test]
     fn a_resizable_window_is_maximized_as_the_window_system_answers() {
         let elsewhere = Frame { x: 200.0, y: 150.0, width: 720.0, height: 480.0 };
-        assert!(is_maximized(true, || true, elsewhere, VISIBLE));
-        assert!(!is_maximized(true, || false, VISIBLE, VISIBLE));
+        assert!(is_maximized(true, || true, elsewhere, Some(VISIBLE)));
+        assert!(!is_maximized(true, || false, VISIBLE, Some(VISIBLE)));
     }
 }
