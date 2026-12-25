@@ -118,12 +118,14 @@ impl MonitorHandle {
         MonitorHandle(hmonitor)
     }
 
-    pub(crate) fn size(&self) -> PhysicalSize<u32> {
-        let rc_monitor = get_monitor_info(self.0).unwrap().monitorInfo.rcMonitor;
-        PhysicalSize {
+    /// The monitor's corner and size on the desktop. `None` for a monitor that is gone: a handle
+    /// names nothing once its monitor is unplugged or switched off.
+    pub(crate) fn bounds(&self) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+        let rc_monitor = get_monitor_info(self.0).ok()?.monitorInfo.rcMonitor;
+        Some((PhysicalPosition { x: rc_monitor.left, y: rc_monitor.top }, PhysicalSize {
             width: (rc_monitor.right - rc_monitor.left) as u32,
             height: (rc_monitor.bottom - rc_monitor.top) as u32,
-        }
+        }))
     }
 
     /// The monitor's work area, i.e. its bounds minus space reserved by the system for things
@@ -179,17 +181,12 @@ impl MonitorHandleProvider for MonitorHandle {
     }
 
     fn name(&self) -> Option<std::borrow::Cow<'_, str>> {
-        let monitor_info = get_monitor_info(self.0).unwrap();
+        let monitor_info = get_monitor_info(self.0).ok()?;
         Some(decode_wide(&monitor_info.szDevice).to_string_lossy().to_string().into())
     }
 
     fn position(&self) -> Option<PhysicalPosition<i32>> {
-        get_monitor_info(self.0)
-            .map(|info| {
-                let rc_monitor = info.monitorInfo.rcMonitor;
-                PhysicalPosition { x: rc_monitor.left, y: rc_monitor.top }
-            })
-            .ok()
+        self.bounds().map(|(position, _)| position)
     }
 
     fn scale_factor(&self) -> f64 {
@@ -216,3 +213,6 @@ impl MonitorHandleProvider for MonitorHandle {
         Box::new(self.video_mode_handles().map(|mode| mode.mode))
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

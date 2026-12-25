@@ -131,3 +131,7 @@ changelog entry.
   End and so on.
 - On Windows, keep the theme given to `Window::set_theme` when a system setting changes.
 - On X11, `Window::set_theme(None)` takes the theme hint away instead of asking for the dark one.
+- On Windows, fix a panic in `MonitorHandle::name` when the monitor has been unplugged or switched off,
+  and in `Window::set_fullscreen` when it has or when it refuses the video mode. A borderless
+  fullscreen on a monitor that is gone takes the one that the window is on, and after an exclusive
+  one that failed the window is what it was before, and `Window::fullscreen` says so.
