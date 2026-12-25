@@ -403,6 +403,7 @@ impl EventLoop {
                             keycode,
                             meta: key.meta_state(),
                             repeat: key.repeat_count() > 0,
+                            canceled: key.flags().cancelled(),
                         };
                         let map = keycodes::key_map(android_app, sample.device);
                         self.keyboard.key(&sample, &map, &mut |event| {

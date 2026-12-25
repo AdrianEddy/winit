@@ -115,8 +115,13 @@ fn press(
     (action, keycode, meta): (KeyAction, Keycode, u32),
     lines: &mut Vec<String>,
 ) {
-    let sample = Sample { device: 4, action, keycode, meta: MetaState(meta), repeat: false };
+    let sample = sample(action, keycode, meta);
     keyboard.key(&sample, layout, &mut |event| lines.push(line(&event)));
+}
+
+fn sample(action: KeyAction, keycode: Keycode, meta: u32) -> Sample {
+    let meta = MetaState(meta);
+    Sample { device: 4, action, keycode, meta, repeat: false, canceled: false }
 }
 
 fn line(event: &WindowEvent) -> String {
@@ -274,7 +279,7 @@ fn right_alt_is_alt_where_nothing_is_under_it() {
     let mut keyboard = Keyboard::default();
     let mut lines = Vec::new();
     for (action, keycode, meta) in [(Down, AltRight, R_ALT), (Down, E, R_ALT)] {
-        let sample = Sample { device: 4, action, keycode, meta: MetaState(meta), repeat: false };
+        let sample = sample(action, keycode, meta);
         keyboard.key(&sample, &US_ONLY, &mut |event| lines.push(line(&event)));
     }
     assert_eq!(lines, ["[Alt] by right Alt", "Alt", r#""e""#]);
@@ -286,7 +291,7 @@ fn right_alt_is_asked_for_each_keyboard_and_press() {
     let mut keyboard = Keyboard::default();
     let mut lines = Vec::new();
     let mut key = |layout: &dyn KeyMap, device, action, keycode, meta| {
-        let sample = Sample { device, action, keycode, meta: MetaState(meta), repeat: false };
+        let sample = Sample { device, ..sample(action, keycode, meta) };
         lines.clear();
         keyboard.key(&sample, layout, &mut |event| lines.push(line(&event)));
         lines.join("; ")
@@ -392,8 +397,7 @@ fn a_held_key_repeats() {
     for (layout, keycode, repeat) in
         [(&GERMAN, AltRight, false), (&US, AltRight, true), (&US, Q, false), (&GERMAN, Q, true)]
     {
-        let (action, meta) = (Down, MetaState(R_ALT));
-        let sample = Sample { device: 4, action, keycode, meta, repeat };
+        let sample = Sample { repeat, ..sample(Down, keycode, R_ALT) };
         keyboard.key(&sample, layout, &mut |event| match &event {
             WindowEvent::KeyboardInput { event: key, .. } => told.push((key.repeat, line(&event))),
             event => told.push((false, line(event))),
@@ -434,6 +438,45 @@ fn the_focus_takes_the_modifiers_with_it() {
         r#""v" types "v""#,
         "[Ctrl] by right Ctrl",
         r#""v""#,
+    ]);
+}
+
+/// Android takes a key back before it tells of the focus, or after. The user released neither.
+#[test]
+fn a_key_that_android_takes_back_is_synthetic() {
+    let mut keyboard = Keyboard::default();
+    let mut told = Vec::new();
+    for (keycode, canceled_before) in [(V, true), (E, false)] {
+        let mut key = |keyboard: &mut Keyboard, action, canceled| {
+            let sample = Sample { canceled, ..sample(action, keycode, 0) };
+            keyboard.key(&sample, &GENERIC, &mut |event| match &event {
+                WindowEvent::KeyboardInput { is_synthetic, .. } => {
+                    told.push((*is_synthetic, line(&event)))
+                },
+                other => panic!("no modifier is held: {other:?}"),
+            });
+        };
+        key(&mut keyboard, Down, false);
+        key(&mut keyboard, Up, false);
+        key(&mut keyboard, Down, false);
+        if canceled_before {
+            key(&mut keyboard, Up, true);
+        }
+        keyboard.focus_lost(&mut |event| panic!("no modifier was held: {event:?}"));
+        if !canceled_before {
+            key(&mut keyboard, Up, true);
+        }
+    }
+    let told: Vec<_> = told.iter().map(|(synthetic, line)| (*synthetic, line.as_str())).collect();
+    assert_eq!(told, [
+        (false, r#""v" types "v""#),
+        (false, r#"up "v""#),
+        (false, r#""v" types "v""#),
+        (true, r#"up "v""#),
+        (false, r#""e" types "e""#),
+        (false, r#"up "e""#),
+        (false, r#""e" types "e""#),
+        (true, r#"up "e""#),
     ]);
 }
 

@@ -129,6 +129,8 @@ changelog entry.
   a US one, without text, and `KeyEvent::key_without_modifiers` without Shift too.
 - On Android, report Tab and Enter as named keys, and the keypad without Num Lock as the arrows, Home,
   End and so on.
+- On Android, set `is_synthetic` for the release of a key that the system takes back, as the window loses
+  the focus or the keyboard is removed.
 - On Windows, keep the theme given to `Window::set_theme` when a system setting changes.
 - On X11, `Window::set_theme(None)` takes the theme hint away instead of asking for the dark one.
 - On Windows, fix a panic in `MonitorHandle::name` when the monitor has been unplugged or switched off,

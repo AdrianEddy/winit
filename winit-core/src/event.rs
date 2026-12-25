@@ -203,13 +203,19 @@ pub enum WindowEvent {
         device_id: Option<DeviceId>,
         event: KeyEvent,
 
-        /// If `true`, the event was generated synthetically by winit
+        /// If `true`, the event was generated synthetically by winit, or by the system,
         /// in one of the following circumstances:
         ///
         /// * Synthetic key press events are generated for all keys pressed when a window gains
         ///   focus. Likewise, synthetic key release events are generated for all keys pressed when
         ///   a window goes out of focus. ***Currently, this is only functional on X11 and
         ///   Windows***
+        /// * Android releases the keys that are held, and marks each release as canceled, when the
+        ///   window goes out of focus, before [`WindowEvent::Focused`] or after it, and when their
+        ///   keyboard is removed.
+        ///
+        /// The user didn't press or release the key then, and the event isn't meant to act: a
+        /// button that a canceled release of Space lets go of isn't clicked.
         ///
         /// Otherwise, this value is always `false`.
         is_synthetic: bool,
