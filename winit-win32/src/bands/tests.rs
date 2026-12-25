@@ -3802,7 +3802,7 @@ fn fullscreen_looks(w: &Window) -> (Option<bool>, WindowFlags, Looks) {
 fn monitor_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     let monitor = monitor::current_monitor(hwnd);
     let (x, y): (i32, i32) = monitor.position().unwrap_or_default().into();
-    let (width, height): (u32, u32) = monitor.size().into();
+    let (width, height): (u32, u32) = monitor.bounds().unwrap().1.into();
     (x, y, x + width as i32, y + height as i32)
 }
 

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{self, MaybeUninit};
@@ -21,8 +20,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 #[cfg(not(test))]
 use windows_sys::Win32::Graphics::Gdi::{CDS_FULLSCREEN, ChangeDisplaySettingsExW};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRectRgn, CreateSolidBrush, DEVMODEW, DISP_CHANGE, DISP_CHANGE_BADFLAGS,
-    DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL,
+    ClientToScreen, CreateRectRgn, CreateSolidBrush, DEVMODEW, DISP_CHANGE, DISP_CHANGE_SUCCESSFUL,
     DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow, ScreenToClient,
 };
 use windows_sys::Win32::System::Com::{
@@ -42,12 +40,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, LoadCursorW, MENU_ITEM_STATE,
     MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
-    SM_DIGITIZER, SW_HIDE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetPropW,
-    SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SETICON,
-    WM_SYSCOMMAND, WNDCLASSEXW,
+    RegisterClassExW, RemovePropW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
+    SC_SIZE, SM_DIGITIZER, SW_HIDE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
+    SetPropW, SetWindowDisplayAffinity, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_NCLBUTTONDOWN, WM_SETICON, WM_SYSCOMMAND, WNDCLASSEXW,
 };
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
@@ -1025,9 +1023,9 @@ impl CoreWindow for Window {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
 
-        // An exclusive fullscreen in a video mode its monitor does not list is refused before winit
-        // records it: the window's thread would abandon it, leaving `fullscreen()` answering a
-        // fullscreen the window never entered, with no state reported.
+        // An exclusive fullscreen in a video mode its monitor does not list, or on a monitor that
+        // is gone, is refused before winit records it: the window never enters it, and no state is
+        // reported.
         if let Some(Fullscreen::Exclusive(monitor, video_mode)) = &fullscreen {
             let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
             if !monitor.video_mode_handles().any(|mode| &mode.mode == video_mode) {
@@ -1101,24 +1099,26 @@ impl CoreWindow for Window {
                 (_, Some(Fullscreen::Exclusive(monitor, video_mode))) => {
                     let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
                     let video_mode =
-                        match monitor.video_mode_handles().find(|mode| &mode.mode == video_mode) {
-                            Some(monitor) => monitor,
-                            None => return,
-                        };
-                    let monitor_info = monitor::get_monitor_info(monitor.native_id() as _).unwrap();
-
-                    let res = unsafe {
-                        change_display_settings(
-                            monitor_info.szDevice.as_ptr(),
-                            &*video_mode.native_video_mode,
-                        )
-                    };
-
-                    debug_assert!(res != DISP_CHANGE_BADFLAGS);
-                    debug_assert!(res != DISP_CHANGE_BADMODE);
-                    debug_assert!(res != DISP_CHANGE_BADPARAM);
-                    debug_assert!(res != DISP_CHANGE_FAILED);
-                    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
+                        monitor.video_mode_handles().find(|mode| &mode.mode == video_mode);
+                    let monitor_info = monitor::get_monitor_info(monitor.native_id() as _).ok();
+                    let res = video_mode.zip(monitor_info).map(|(mode, info)| unsafe {
+                        change_display_settings(info.szDevice.as_ptr(), &*mode.native_video_mode)
+                    });
+                    if res != Some(DISP_CHANGE_SUCCESSFUL) {
+                        // The monitor went after the request was recorded, or doesn't take the
+                        // mode: the window stays as it was, and `fullscreen()` says so.
+                        warn!("no exclusive fullscreen, the display's mode is as it was: {res:?}");
+                        let mut state = window_state.lock().unwrap();
+                        if state.fullscreen == fullscreen {
+                            // In no fullscreen, the request before this one failed as well.
+                            let is_fullscreen = state.window_flags.intersects(
+                                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                                    | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                            );
+                            state.fullscreen = old_fullscreen.clone().filter(|_| is_fullscreen);
+                        }
+                        return;
+                    }
                 },
                 (Some(Fullscreen::Exclusive(..)), _) => reset_display_mode(),
                 _ => (),
@@ -1186,19 +1186,17 @@ impl CoreWindow for Window {
 
                     window_state.lock().unwrap().saved_window = Some(SavedWindow { placement });
 
-                    let monitor = match &fullscreen {
+                    // A monitor can be gone by now, unplugged or switched off. One that was asked
+                    // for leaves the window its current monitor, as if none was. With no monitor
+                    // to read, the window keeps its place.
+                    let asked = match &fullscreen {
                         Fullscreen::Exclusive(monitor, _)
                         | Fullscreen::Borderless(Some(monitor)) => {
-                            Some(Cow::Borrowed(monitor.cast_ref::<MonitorHandle>().unwrap()))
+                            monitor.cast_ref::<MonitorHandle>().unwrap().bounds()
                         },
                         _ => None,
                     };
-
-                    let monitor = monitor
-                        .unwrap_or_else(|| Cow::Owned(monitor::current_monitor(window.hwnd())));
-
-                    let position: (i32, i32) = monitor.position().unwrap_or_default().into();
-                    let size: (u32, u32) = monitor.size().into();
+                    let bounds = asked.or_else(|| monitor::current_monitor(window.hwnd()).bounds());
 
                     // The bounds call activates a visible window that is to be activated, as the
                     // frame refresh does (`activates_fullscreen`), which can hand the default IME
@@ -1210,14 +1208,19 @@ impl CoreWindow for Window {
                     }
                     #[cfg(test)]
                     crate::bands::trace::native("fullscreen bounds", window.hwnd());
+                    let (position, size) = bounds.unwrap_or_else(|| {
+                        warn!("no monitor to place the fullscreen window on");
+                        bounds_flags |= SWP_NOMOVE | SWP_NOSIZE;
+                        Default::default()
+                    });
                     crate::bands::activating(&mut level, || unsafe {
                         SetWindowPos(
                             window.hwnd(),
                             ptr::null_mut(),
-                            position.0,
-                            position.1,
-                            size.0 as i32,
-                            size.1 as i32,
+                            position.x,
+                            position.y,
+                            size.width as i32,
+                            size.height as i32,
                             bounds_flags,
                         ) != 0
                     });
@@ -2262,7 +2265,8 @@ pub fn com_initialized() {
 /// its registry mode with both null. The unit tests record the call instead, and never change a
 /// display's mode; they mark where the call would send its messages ("When the display mode is
 /// changed dynamically, the WM_DISPLAYCHANGE message is sent to all running applications"), in
-/// which the application's code can run.
+/// which the application's code can run. A test can have the display refuse the mode
+/// (`monitor::tests::REFUSED`).
 unsafe fn change_display_settings(device: PCWSTR, mode: *const DEVMODEW) -> DISP_CHANGE {
     #[cfg(test)]
     {
@@ -2270,6 +2274,9 @@ unsafe fn change_display_settings(device: PCWSTR, mode: *const DEVMODEW) -> DISP
         crate::bands::trace::call(crate::bands::trace::Call::ChangeDisplaySettings {
             reset: mode.is_null(),
         });
+        if !mode.is_null() && crate::monitor::tests::REFUSED.get() {
+            return windows_sys::Win32::Graphics::Gdi::DISP_CHANGE_FAILED;
+        }
         crate::bands::trace::mark("display mode changed");
         DISP_CHANGE_SUCCESSFUL
     }
@@ -2283,12 +2290,9 @@ unsafe fn change_display_settings(device: PCWSTR, mode: *const DEVMODEW) -> DISP
 /// names no window.
 fn reset_display_mode() {
     let res = unsafe { change_display_settings(ptr::null(), ptr::null()) };
-
-    debug_assert!(res != DISP_CHANGE_BADFLAGS);
-    debug_assert!(res != DISP_CHANGE_BADMODE);
-    debug_assert!(res != DISP_CHANGE_BADPARAM);
-    debug_assert!(res != DISP_CHANGE_FAILED);
-    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
+    if res != DISP_CHANGE_SUCCESSFUL {
+        warn!("the displays' modes were not reset: {res}");
+    }
 }
 
 // Reference Implementation:
