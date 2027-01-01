@@ -13,7 +13,9 @@ use tracing::warn;
 
 #[cfg(feature = "sctk-adwaita")]
 use super::create_sctk_adwaita_config;
-use super::{MIN_WINDOW_SIZE, WindowState, WindowType, WinitFrame};
+use super::{
+    MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, WindowState, WindowType, WinitFrame, given_surface_size,
+};
 
 impl WindowState {
     pub fn configure_popup(&mut self, mut configure: PopupConfigure) -> bool {
@@ -21,7 +23,7 @@ impl WindowState {
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.
         if let Some(initial_size) = self.initial_size.take() {
-            self.size = initial_size.to_logical(self.scale_factor());
+            self.size = given_surface_size(initial_size, self.scale_factor);
         }
 
         // The popup was constrained to a different size by the compositor
@@ -74,7 +76,7 @@ impl WindowState {
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.
         if let Some(initial_size) = self.initial_size.take() {
-            self.size = initial_size.to_logical(self.scale_factor());
+            self.size = given_surface_size(initial_size, self.scale_factor);
             self.stateless_size = self.size;
             self.reapply_initial_surface_size_limits();
         }
@@ -194,6 +196,7 @@ impl WindowState {
             // This ensures that we can always reach the min size and the increments are
             // calculated from it.
             let snap = |size: u32, min: u32, increment: u32, floor: u32| {
+                let min = min.min(MAX_WINDOW_SIZE);
                 let steps = size.saturating_sub(min) / increment;
                 let floor_steps = floor.saturating_sub(min).div_ceil(increment);
                 min + steps.max(floor_steps) * increment

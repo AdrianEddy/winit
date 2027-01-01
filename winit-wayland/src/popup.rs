@@ -21,7 +21,7 @@ use winit_core::window::{
 use super::ActiveEventLoop;
 use crate::WindowAttributesWayland;
 use crate::window::common::WindowCommon;
-use crate::window::state::{WindowParent, WindowState, WindowType};
+use crate::window::state::{WindowParent, WindowState, WindowType, given_surface_size};
 use crate::window::{Handles, finish_window_setup};
 
 #[derive(Debug)]
@@ -62,11 +62,16 @@ impl Popup {
         // Use the scale factor and xdg geometry of the parent.
         let scale_factor = parent_window_state.scale_factor();
         const BAD_SIZE_ERROR: InvalidInput =
-            InvalidInput::new("Bad surface size for Popup window (missing or zero)");
-        let size = attributes.surface_size.ok_or(BAD_SIZE_ERROR)?.to_logical(scale_factor);
-        if size.width == 0_i32 || size.height == 0_i32 {
+            InvalidInput::new("Bad surface size for Popup window (missing or not positive)");
+        let size = attributes.surface_size.ok_or(BAD_SIZE_ERROR)?;
+        let is_positive = match size {
+            Size::Physical(size) => size.width > 0 && size.height > 0,
+            Size::Logical(size) => size.width > 0. && size.height > 0.,
+        };
+        if !is_positive {
             return Err(BAD_SIZE_ERROR.into());
         }
+        let size = given_surface_size(size, scale_factor).cast::<i32>();
 
         // Anchoring
         // The anchor rect is relative to the parent window geometry, so we need to subtract

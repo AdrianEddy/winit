@@ -1151,7 +1151,10 @@ impl Dispatch<WlShmPool, Arc<Pool>> for Server {
                 let pool = Arc::clone(pool);
                 data_init.init(id, BufferInfo { pool, offset, width, height, stride });
             },
-            wl_shm_pool::Request::Resize { size } => *pool.size.lock().unwrap() = size,
+            wl_shm_pool::Request::Resize { size } => {
+                let before = std::mem::replace(&mut *pool.size.lock().unwrap(), size);
+                assert!(size >= before, "a pool only grows: {before} to {size}");
+            },
             _ => {},
         }
     }

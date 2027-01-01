@@ -100,8 +100,6 @@ impl WindowCommon {
     /// Set the maximum surface size for the window.
     #[inline]
     pub(crate) fn set_max_surface_size(&self, max_size: Option<Size>) {
-        let scale_factor = self.scale_factor();
-        let max_size = max_size.map(|size| size.to_logical(scale_factor));
         self.state.lock().unwrap().set_max_surface_size(max_size);
         // NOTE: Requires commit to be applied.
         self.request_redraw();

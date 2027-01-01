@@ -56,6 +56,19 @@ pub type WinitFrame = sctk::shell::xdg::fallback_frame::FallbackFrame<WinitState
 // Minimum window surface size.
 const MIN_WINDOW_SIZE: LogicalSize<u32> = LogicalSize::new(2, 1);
 
+/// The largest surface size that an application gives a window, far above any desktop's. With the
+/// borders it has to fit the protocol's `i32`, and so has the memory that those are drawn into, at
+/// every scale up to 5.
+const MAX_WINDOW_SIZE: u32 = (1 << 14) - 1;
+
+/// The surface size that an application gives, in logical pixels: at least one, as a size below
+/// that converts to 0, which neither the frame nor the protocol takes, and at most
+/// [`MAX_WINDOW_SIZE`].
+pub(crate) fn given_surface_size(size: Size, scale_factor: f64) -> LogicalSize<u32> {
+    let size: LogicalSize<u32> = size.to_logical(scale_factor);
+    LogicalSize::new(size.width.clamp(1, MAX_WINDOW_SIZE), size.height.clamp(1, MAX_WINDOW_SIZE))
+}
+
 /// The parent of a window or popup.
 pub struct WindowParent {
     /// The id of the parent.
@@ -323,8 +336,8 @@ impl WindowState {
             scale_default_due: false,
             shm: winit_state.shm.wl_shm().clone(),
             image_pool: winit_state.image_pool.clone(),
-            size: initial_size.to_logical(scale_factor),
-            stateless_size: initial_size.to_logical(scale_factor),
+            size: given_surface_size(initial_size, scale_factor),
+            stateless_size: given_surface_size(initial_size, scale_factor),
             initial_size: Some(initial_size),
             initial_min_surface_size: None,
             initial_max_surface_size: None,
@@ -541,17 +554,17 @@ impl WindowState {
         match &self.window {
             WindowType::Window { last_configure, .. } => {
                 if last_configure.as_ref().map(Self::is_stateless).unwrap_or(true) {
-                    self.resize(surface_size.to_logical(self.scale_factor()))
+                    self.resize(given_surface_size(surface_size, self.scale_factor))
                 }
             },
             WindowType::Dialog { last_configure, .. } => {
                 if last_configure.as_ref().map(Self::is_stateless).unwrap_or(true) {
-                    self.resize(surface_size.to_logical(self.scale_factor()))
+                    self.resize(given_surface_size(surface_size, self.scale_factor))
                 }
             },
             WindowType::Popup { popup, xdg_positioner, .. } => {
-                let size = surface_size.to_logical(self.scale_factor());
-                xdg_positioner.set_size(size.width, size.height);
+                let size = given_surface_size(surface_size, self.scale_factor);
+                xdg_positioner.set_size(size.width as i32, size.height as i32);
                 if popup.xdg_popup().version() >= 3 {
                     popup.reposition(xdg_positioner, 0);
                 }
@@ -702,8 +715,12 @@ impl WindowState {
     /// Set the resize increments of the window, at least one logical pixel on each axis: an
     /// increment smaller than that converts to 0, and a step of one pixel snaps nothing.
     pub fn set_resize_increments(&mut self, increments: Option<LogicalSize<u32>>) {
-        self.resize_increments =
-            increments.map(|size| LogicalSize::new(size.width.max(1), size.height.max(1)));
+        self.resize_increments = increments.map(|size| {
+            LogicalSize::new(
+                size.width.clamp(1, MAX_WINDOW_SIZE),
+                size.height.clamp(1, MAX_WINDOW_SIZE),
+            )
+        });
         // NOTE: We don't update the window size here, because it will be done on the next resize
         // or configure event.
     }
@@ -720,8 +737,16 @@ impl WindowState {
     }
 
     /// Set maximum inner window size.
-    pub fn set_max_surface_size(&mut self, size: Option<LogicalSize<u32>>) {
-        self.max_surface_size = size;
+    pub fn set_max_surface_size(&mut self, size: Option<Size>) {
+        // 0 is no maximum, which a size below a logical pixel isn't, though it converts to 0.
+        self.max_surface_size = size.map(|size| {
+            let given: PhysicalSize<f64> = size.to_physical(self.scale_factor);
+            let size: LogicalSize<u32> = size.to_logical(self.scale_factor);
+            LogicalSize::new(
+                size.width.max((given.width > 0.).into()),
+                size.height.max((given.height > 0.).into()),
+            )
+        });
         self.reload_min_max_hints();
     }
 
@@ -804,7 +829,7 @@ impl WindowState {
     /// and keep them for the first configure (`reapply_initial_surface_size_limits`).
     pub fn set_initial_surface_size_limits(&mut self, min: Option<Size>, max: Option<Size>) {
         self.set_min_surface_size(min.map(|size| size.to_logical(self.scale_factor)));
-        self.set_max_surface_size(max.map(|size| size.to_logical(self.scale_factor)));
+        self.set_max_surface_size(max);
         self.initial_min_surface_size = min;
         self.initial_max_surface_size = max;
     }
@@ -827,7 +852,7 @@ impl WindowState {
         let min = self.initial_min_surface_size.take();
         let max = self.initial_max_surface_size.take();
         self.set_min_surface_size(min.map(|size| size.to_logical(self.scale_factor)));
-        self.set_max_surface_size(max.map(|size| size.to_logical(self.scale_factor)));
+        self.set_max_surface_size(max);
     }
 
     /// Reload the hints for minimum and maximum sizes.
@@ -841,8 +866,18 @@ impl WindowState {
         };
 
         // Ensure that the window has the right minimum size.
-        min.width = min.width.max(MIN_WINDOW_SIZE.width);
-        min.height = min.height.max(MIN_WINDOW_SIZE.height);
+        min.width = min.width.clamp(MIN_WINDOW_SIZE.width, MAX_WINDOW_SIZE);
+        min.height = min.height.clamp(MIN_WINDOW_SIZE.height, MAX_WINDOW_SIZE);
+        // A maximum smaller than the minimum is a protocol error, which ends the connection. 0 is
+        // no maximum, and a huge one is none either: an application that limits one axis alone
+        // gives it for the other.
+        let at_least = |max: u32, min: u32| match max {
+            1..=MAX_WINDOW_SIZE => max.max(min),
+            _ => 0,
+        };
+        let max = max.map(|max| {
+            LogicalSize::new(at_least(max.width, min.width), at_least(max.height, min.height))
+        });
 
         // Add the borders.
         let add_borders = |size: LogicalSize<u32>| {
@@ -854,8 +889,12 @@ impl WindowState {
 
         let min = add_borders(min);
         xdg_toplevel.set_min_size(min.width as _, min.height as _);
-        let max = max.map(add_borders).unwrap_or_default();
-        xdg_toplevel.set_max_size(max.width as _, max.height as _);
+        let max = max.unwrap_or_default();
+        let outer_max = add_borders(max);
+        xdg_toplevel.set_max_size(
+            if max.width == 0 { 0 } else { outer_max.width as _ },
+            if max.height == 0 { 0 } else { outer_max.height as _ },
+        );
     }
 
     pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
