@@ -176,7 +176,8 @@ impl WindowState {
         // However, we MUST NOT snap if the compositor enforces a specific size (constrain == false,
         // or states like Maximized/Tiled). Snapping in these cases (e.g. corner tiling) would
         // shrink the window below the allocated area, creating visible gaps between valid
-        // windows or screen edges.
+        // windows or screen edges. Nor do we where the user cannot resize the window: it has the
+        // size the application gave it.
         let was_resizing = matches!(
             &self.window,
             WindowType::Window { last_configure: Some(last), .. }
@@ -185,6 +186,7 @@ impl WindowState {
         );
         if (constrain || configure.is_resizing() || was_resizing)
             && stateless
+            && self.resizable
             && let Some(increments) = self.resize_increments
         {
             // We use min size as a base size for the increments, similar to how X11 does it.

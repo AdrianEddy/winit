@@ -62,3 +62,20 @@ fn increments_below_a_logical_pixel_snap_nothing() {
         assert_eq!(window.surface_size(), PhysicalSize::new(1503, 900));
     });
 }
+
+/// A window of a fixed size has that size, whatever its increments and limits. RED with a fixed
+/// window snapped: 588 by 438.
+#[test]
+fn increments_leave_a_fixed_window_its_size() {
+    let attributes = |attributes: WindowAttributes| {
+        attributes
+            .with_resizable(false)
+            .with_surface_size(PhysicalSize::new(600, 450))
+            .with_min_surface_size(PhysicalSize::new(300, 150))
+            .with_surface_resize_increments(PhysicalSize::new(36, 36))
+    };
+    with("increments_leave_a_fixed_window_its_size", attributes, |mut session| {
+        assert_eq!(session.shared_window().surface_size(), PhysicalSize::new(600, 450));
+        assert_eq!(session.query(|server| server.limits()), [[200, 150]; 2]);
+    });
+}
