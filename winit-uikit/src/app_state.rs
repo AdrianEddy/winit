@@ -57,7 +57,18 @@ pub(crate) enum EventWrapper {
     /// The event loop proxy's wake-up: one queued stands for every signal performed until it is
     /// delivered.
     ProxyWakeUp(CoalescedEvent),
+    Application(ApplicationEvent),
     LifeCycle(LifeCycle),
+}
+
+/// The events of `ApplicationHandler` that aren't about a window.
+#[derive(Debug)]
+pub(crate) enum ApplicationEvent {
+    CanCreateSurfaces,
+    DestroySurfaces,
+    Resumed,
+    Suspended,
+    MemoryWarning,
 }
 
 /// The events of `ApplicationHandlerExtIOS`.
@@ -110,6 +121,8 @@ pub(crate) struct AppState {
     event_loop_proxy: Arc<EventLoopProxy>,
     /// Whether an `EventWrapper::ProxyWakeUp` waits to be delivered, kept by its token.
     proxy_wake_up_queued: Cell<bool>,
+    /// Whether a wake-up was delivered too late in this iteration for the application to act on it.
+    iteration_owed: Cell<bool>,
     /// The phase the application was told of last.
     phase: Cell<Phase>,
     queued_events: RefCell<VecDeque<EventWrapper>>,
@@ -123,6 +136,7 @@ impl fmt::Debug for AppState {
             .field("waker", &self.waker)
             .field("event_loop_proxy", &self.event_loop_proxy)
             .field("proxy_wake_up_queued", &self.proxy_wake_up_queued)
+            .field("iteration_owed", &self.iteration_owed)
             .field("queued_events", &"RefCell<...>")
             .field("queued_gpu_redraws", &"Cell<...>")
             .finish_non_exhaustive()
@@ -154,6 +168,7 @@ impl AppState {
                 waker: EventLoopWaker::new(CFRunLoop::main().unwrap()),
                 event_loop_proxy,
                 proxy_wake_up_queued: Cell::new(false),
+                iteration_owed: Cell::new(false),
                 phase: Cell::new(Phase::Background),
                 queued_events: RefCell::new(VecDeque::new()),
                 queued_gpu_redraws: Cell::new(HashSet::new()),
@@ -354,8 +369,7 @@ pub(crate) fn handle_can_create_surfaces(mtm: MainThreadMarker) {
     if !this.has_launched() || this.has_terminated() {
         return;
     }
-    get_handler(mtm).handle(|app| app.can_create_surfaces(&ActiveEventLoop { mtm }));
-    handle_nonuser_events(mtm, []);
+    handle_nonuser_event(mtm, EventWrapper::Application(ApplicationEvent::CanCreateSurfaces));
 }
 
 pub(crate) fn handle_destroy_surfaces(mtm: MainThreadMarker) {
@@ -363,13 +377,15 @@ pub(crate) fn handle_destroy_surfaces(mtm: MainThreadMarker) {
     if !this.has_launched() || this.has_terminated() {
         return;
     }
-    get_handler(mtm).handle(|app| app.destroy_surfaces(&ActiveEventLoop { mtm }));
-    handle_nonuser_events(mtm, []);
+    handle_nonuser_event(mtm, EventWrapper::Application(ApplicationEvent::DestroySurfaces));
 }
 
 // AppState::did_finish_launching handles the special transition `Init`
 pub fn handle_wakeup_transition(mtm: MainThreadMarker) {
     let this = AppState::get(mtm);
+    if in_nested_run_loop(mtm) {
+        return;
+    }
     let cause = match this.wakeup_transition() {
         None => return,
         Some(cause) => cause,
@@ -458,7 +474,7 @@ fn winit_views(application: &UIApplication) -> Vec<Retained<WinitView>> {
 
 pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
     let this = AppState::get(mtm);
-    if !this.has_launched() || this.has_terminated() {
+    if !this.has_launched() || this.has_terminated() || in_nested_run_loop(mtm) {
         return;
     }
     match this.state.get() {
@@ -480,22 +496,33 @@ pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
 }
 
 pub fn handle_events_cleared(mtm: MainThreadMarker) {
-    AppState::get(mtm).events_cleared_transition();
+    if in_nested_run_loop(mtm) {
+        return;
+    }
+    let this = AppState::get(mtm);
+    this.events_cleared_transition();
+    if this.iteration_owed.take() {
+        // Nothing of the application runs between here and the sleep that this ends.
+        CFRunLoop::main().unwrap().wake_up();
+    }
+}
+
+/// Whether this turn is one of a run loop that the application's handler itself runs. It is no
+/// iteration of the event loop, and the events of its time wait until the handler is done.
+fn in_nested_run_loop(mtm: MainThreadMarker) -> bool {
+    get_handler(mtm).in_use()
 }
 
 pub(crate) fn handle_resumed(mtm: MainThreadMarker) {
-    get_handler(mtm).handle(|app| app.resumed(&ActiveEventLoop { mtm }));
-    handle_nonuser_events(mtm, []);
+    handle_nonuser_event(mtm, EventWrapper::Application(ApplicationEvent::Resumed));
 }
 
 pub(crate) fn handle_suspended(mtm: MainThreadMarker) {
-    get_handler(mtm).handle(|app| app.suspended(&ActiveEventLoop { mtm }));
-    handle_nonuser_events(mtm, []);
+    handle_nonuser_event(mtm, EventWrapper::Application(ApplicationEvent::Suspended));
 }
 
 pub(crate) fn handle_memory_warning(mtm: MainThreadMarker) {
-    get_handler(mtm).handle(|app| app.memory_warning(&ActiveEventLoop { mtm }));
-    handle_nonuser_events(mtm, []);
+    handle_nonuser_event(mtm, EventWrapper::Application(ApplicationEvent::MemoryWarning));
 }
 
 pub(crate) fn terminated(application: &UIApplication) {
@@ -523,8 +550,24 @@ fn handle_wrapped_event(mtm: MainThreadMarker, event: EventWrapper) {
             // Gone before the handler runs: a signal performed while it does is delivered by a
             // wake-up of its own.
             drop(wake_up);
-            get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }))
+            get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }));
+            // A run loop of the handler's own took it in, during `about_to_wait` or a redraw behind
+            // that. Its turns are no iterations of the event loop, so one follows.
+            let this = AppState::get(mtm);
+            if matches!(this.state.get(), AppStateImpl::ProcessingRedraws { .. }) {
+                this.iteration_owed.set(true);
+            }
         },
+        EventWrapper::Application(event) => get_handler(mtm).handle(|app| {
+            let event_loop = &ActiveEventLoop { mtm };
+            match event {
+                ApplicationEvent::CanCreateSurfaces => app.can_create_surfaces(event_loop),
+                ApplicationEvent::DestroySurfaces => app.destroy_surfaces(event_loop),
+                ApplicationEvent::Resumed => app.resumed(event_loop),
+                ApplicationEvent::Suspended => app.suspended(event_loop),
+                ApplicationEvent::MemoryWarning => app.memory_warning(event_loop),
+            }
+        }),
         EventWrapper::LifeCycle(event) => get_handler(mtm).handle(|app| {
             let Some(app) = app.ios_handler() else { return };
             let event_loop = &ActiveEventLoop { mtm };
