@@ -48,7 +48,7 @@ define_class!(
         fn become_key_window(&self) {
             let _entered = debug_span!("becomeKeyWindow").entered();
             let mtm = MainThreadMarker::new().unwrap();
-            if let Some(window_id) = self.focused_window_id() {
+            if let Some(window_id) = focused_window_id(self) {
                 app_state::handle_nonuser_event(mtm, EventWrapper::Window {
                     window_id,
                     event: WindowEvent::Focused(true),
@@ -61,7 +61,7 @@ define_class!(
         fn resign_key_window(&self) {
             let _entered = debug_span!("resignKeyWindow").entered();
             let mtm = MainThreadMarker::new().unwrap();
-            if let Some(window_id) = self.focused_window_id() {
+            if let Some(window_id) = focused_window_id(self) {
                 app_state::handle_nonuser_event(mtm, EventWrapper::Window {
                     window_id,
                     event: WindowEvent::Focused(false),
@@ -71,6 +71,22 @@ define_class!(
         }
     }
 );
+
+/// The id of the winit window whose focus follows `window`'s key status: that of the topmost
+/// dialog, or the window itself. A view controller that isn't winit's may be presented above it,
+/// such as an alert, and may be the one that presents the dialog.
+fn focused_window_id(window: &UIWindow) -> Option<WindowId> {
+    let mut focused = None;
+    let mut next = window.rootViewController();
+    while let Some(view_controller) = next {
+        let view = view_controller.viewIfLoaded();
+        if let Some(view) = view.as_ref().and_then(|view| view.downcast_ref::<WinitView>()) {
+            focused = Some(view.id());
+        }
+        next = view_controller.presentedViewController();
+    }
+    focused
+}
 
 impl WinitUIWindow {
     pub(crate) fn new(
@@ -125,18 +141,6 @@ impl WinitUIWindow {
         }
 
         this
-    }
-
-    /// The id of the winit window whose focus follows this `UIWindow`'s key status: the topmost
-    /// view controller presented on the root view controller, i.e. the topmost dialog, or the root
-    /// view controller itself if no dialog is presented.
-    fn focused_window_id(&self) -> Option<WindowId> {
-        let mut view_controller = self.rootViewController()?;
-        while let Some(presented) = view_controller.presentedViewController() {
-            view_controller = presented;
-        }
-        let view = view_controller.viewIfLoaded()?;
-        view.downcast_ref::<WinitView>().map(|view| view.id())
     }
 
     /// Moves the window to `screen`, which is slow, so it is avoided if the window is already
@@ -578,8 +582,9 @@ impl Inner {
 
     pub fn has_focus(&self) -> bool {
         // A view controller that presents a dialog has lost the focus to it.
-        self.view_controller.presentedViewController().is_none()
-            && self.ui_window().is_some_and(|window| window.isKeyWindow())
+        self.ui_window().is_some_and(|window| {
+            window.isKeyWindow() && focused_window_id(&window) == Some(self.id())
+        })
     }
 
     #[inline]
