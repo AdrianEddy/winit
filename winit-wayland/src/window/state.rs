@@ -699,9 +699,11 @@ impl WindowState {
         self.scale_factor
     }
 
-    /// Set the resize increments of the window.
+    /// Set the resize increments of the window, at least one logical pixel on each axis: an
+    /// increment smaller than that converts to 0, and a step of one pixel snaps nothing.
     pub fn set_resize_increments(&mut self, increments: Option<LogicalSize<u32>>) {
-        self.resize_increments = increments;
+        self.resize_increments =
+            increments.map(|size| LogicalSize::new(size.width.max(1), size.height.max(1)));
         // NOTE: We don't update the window size here, because it will be done on the next resize
         // or configure event.
     }

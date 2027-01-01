@@ -48,15 +48,17 @@ fn a_fixed_window_keeps_the_limits_it_was_made_with() {
     });
 }
 
-/// An increment smaller than a logical pixel is none: it snaps nothing and divides nothing.
+/// An increment smaller than a logical pixel is a step of one: it snaps nothing and divides
+/// nothing, while the other axis snaps.
 #[test]
 fn increments_below_a_logical_pixel_snap_nothing() {
     let attributes = |attributes: WindowAttributes| {
-        attributes.with_surface_resize_increments(PhysicalSize::new(1, 1))
+        attributes.with_surface_resize_increments(PhysicalSize::new(1, 12))
     };
     with("increments_below_a_logical_pixel_snap_nothing", attributes, |mut session| {
         let window = session.shared_window();
+        assert_eq!(window.surface_resize_increments(), Some(PhysicalSize::new(3, 12)));
         session.script(|server| server.configure_to(501, 303, &[State::Resizing]));
-        assert_eq!(window.surface_size(), PhysicalSize::new(1503, 909));
+        assert_eq!(window.surface_size(), PhysicalSize::new(1503, 900));
     });
 }
