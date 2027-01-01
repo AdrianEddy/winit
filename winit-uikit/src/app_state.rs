@@ -1,7 +1,7 @@
 #![deny(unused_results)]
 
-use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashSet, VecDeque};
 use std::os::raw::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,6 +24,7 @@ use winit_core::event_loop::ControlFlow;
 use winit_core::window::WindowId;
 
 use crate::event_loop::ActiveEventLoop;
+use crate::scene;
 use crate::view::WinitView;
 use crate::window::WinitUIWindow;
 
@@ -56,6 +57,25 @@ pub(crate) enum EventWrapper {
     /// The event loop proxy's wake-up: one queued stands for every signal performed until it is
     /// delivered.
     ProxyWakeUp(CoalescedEvent),
+    LifeCycle(LifeCycle),
+}
+
+/// The events of `ApplicationHandlerExtIOS`.
+#[derive(Debug)]
+pub(crate) enum LifeCycle {
+    WillEnterForeground,
+    DidBecomeActive,
+    WillResignActive,
+    DidEnterBackground,
+}
+
+/// Where the user interface of the application, or of one scene, is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Phase {
+    Background,
+    /// In the foreground, but it doesn't respond to the user.
+    Inactive,
+    Active,
 }
 
 #[derive(Debug)]
@@ -90,7 +110,9 @@ pub(crate) struct AppState {
     event_loop_proxy: Arc<EventLoopProxy>,
     /// Whether an `EventWrapper::ProxyWakeUp` waits to be delivered, kept by its token.
     proxy_wake_up_queued: Cell<bool>,
-    queued_events: Cell<Vec<EventWrapper>>,
+    /// The phase the application was told of last.
+    phase: Cell<Phase>,
+    queued_events: RefCell<VecDeque<EventWrapper>>,
     queued_gpu_redraws: Cell<HashSet<WindowId>>,
 }
 
@@ -101,7 +123,7 @@ impl fmt::Debug for AppState {
             .field("waker", &self.waker)
             .field("event_loop_proxy", &self.event_loop_proxy)
             .field("proxy_wake_up_queued", &self.proxy_wake_up_queued)
-            .field("queued_events", &"Cell<...>")
+            .field("queued_events", &"RefCell<...>")
             .field("queued_gpu_redraws", &"Cell<...>")
             .finish_non_exhaustive()
     }
@@ -132,7 +154,8 @@ impl AppState {
                 waker: EventLoopWaker::new(CFRunLoop::main().unwrap()),
                 event_loop_proxy,
                 proxy_wake_up_queued: Cell::new(false),
-                queued_events: Cell::new(Vec::new()),
+                phase: Cell::new(Phase::Background),
+                queued_events: RefCell::new(VecDeque::new()),
                 queued_gpu_redraws: Cell::new(HashSet::new()),
             })
             .is_ok()
@@ -140,6 +163,11 @@ impl AppState {
 
     pub(crate) fn get(mtm: MainThreadMarker) -> &'static Self {
         GLOBAL.get(mtm).get().expect("tried to get application state before it was registered")
+    }
+
+    /// The next event that waits for the handler. It leaves no borrow: handling it may queue more.
+    fn next_queued_event(&self) -> Option<EventWrapper> {
+        self.queued_events.borrow_mut().pop_front()
     }
 
     fn has_launched(&self) -> bool {
@@ -292,6 +320,32 @@ pub fn did_finish_launching(mtm: MainThreadMarker, can_create_surfaces: bool) {
         get_handler(mtm).handle(|app| app.can_create_surfaces(&ActiveEventLoop { mtm }));
     }
     handle_nonuser_events(mtm, []);
+    handle_phase(mtm, scene::phase_at_launch(mtm));
+}
+
+/// Tells the application of the changes to `phase` since it was told last.
+pub(crate) fn handle_phase(mtm: MainThreadMarker, phase: Phase) {
+    let this = AppState::get(mtm);
+    // `did_finish_launching` tells of what comes before launching.
+    if !this.has_launched() {
+        return;
+    }
+    let told = this.phase.replace(phase);
+    if phase == Phase::Background {
+        // A redraw that waits for the handler would come before `did_enter_background`, while iOS
+        // refuses the GPU by now.
+        this.queued_events.borrow_mut().retain(|event| !event.is_redraw());
+    }
+    let left = |it| told >= it && phase < it;
+    let entered = |it| told < it && phase >= it;
+    let events = [
+        (left(Phase::Active), LifeCycle::WillResignActive),
+        (left(Phase::Inactive), LifeCycle::DidEnterBackground),
+        (entered(Phase::Inactive), LifeCycle::WillEnterForeground),
+        (entered(Phase::Active), LifeCycle::DidBecomeActive),
+    ];
+    let events = events.into_iter().filter(|(happened, _)| *happened);
+    handle_nonuser_events(mtm, events.map(|(_, event)| EventWrapper::LifeCycle(event)));
 }
 
 pub(crate) fn handle_can_create_surfaces(mtm: MainThreadMarker) {
@@ -338,45 +392,25 @@ pub(crate) fn handle_nonuser_events<I: IntoIterator<Item = EventWrapper>>(
         return;
     }
 
+    // All of them wait in the queue, where `handle_phase` finds the redraws among them.
+    this.queued_events.borrow_mut().extend(events);
     if !get_handler(mtm).ready() {
-        // Prevent re-entrancy; queue the events up for once we're done handling the event instead.
-        let mut queued_events = this.queued_events.take();
-        queued_events.extend(events);
-        this.queued_events.set(queued_events);
+        // Prevent re-entrancy; the events are handled once we're done handling the event instead.
         return;
     }
 
     let processing_redraws = matches!(this.state.get(), AppStateImpl::ProcessingRedraws { .. });
 
-    for event in events {
+    while let Some(event) = this.next_queued_event() {
         if !processing_redraws && event.is_redraw() {
             tracing::info!("processing `RedrawRequested` during the main event loop");
         } else if processing_redraws && !event.is_redraw() {
             tracing::warn!(
-                "processing non `RedrawRequested` event after the main event loop: {:#?}",
+                "processing non-`RedrawRequested` event after the main event loop: {:#?}",
                 event
             );
         }
-        handle_wrapped_event(mtm, event)
-    }
-
-    loop {
-        let queued_events = this.queued_events.take();
-        if queued_events.is_empty() {
-            break;
-        }
-
-        for event in queued_events {
-            if !processing_redraws && event.is_redraw() {
-                tracing::info!("processing `RedrawRequested` during the main event loop");
-            } else if processing_redraws && !event.is_redraw() {
-                tracing::warn!(
-                    "processing non-`RedrawRequested` event after the main event loop: {:#?}",
-                    event
-                );
-            }
-            handle_wrapped_event(mtm, event);
-        }
+        handle_wrapped_event(mtm, event);
     }
 }
 
@@ -386,15 +420,8 @@ fn handle_user_events(mtm: MainThreadMarker) {
         bug!("user events attempted to be sent out while `ProcessingRedraws`");
     }
 
-    loop {
-        let queued_events = this.queued_events.take();
-        if queued_events.is_empty() {
-            break;
-        }
-
-        for event in queued_events {
-            handle_wrapped_event(mtm, event);
-        }
+    while let Some(event) = this.next_queued_event() {
+        handle_wrapped_event(mtm, event);
     }
 }
 
@@ -498,6 +525,16 @@ fn handle_wrapped_event(mtm: MainThreadMarker, event: EventWrapper) {
             drop(wake_up);
             get_handler(mtm).handle(|app| app.proxy_wake_up(&ActiveEventLoop { mtm }))
         },
+        EventWrapper::LifeCycle(event) => get_handler(mtm).handle(|app| {
+            let Some(app) = app.ios_handler() else { return };
+            let event_loop = &ActiveEventLoop { mtm };
+            match event {
+                LifeCycle::WillEnterForeground => app.will_enter_foreground(event_loop),
+                LifeCycle::DidBecomeActive => app.did_become_active(event_loop),
+                LifeCycle::WillResignActive => app.will_resign_active(event_loop),
+                LifeCycle::DidEnterBackground => app.did_enter_background(event_loop),
+            }
+        }),
     }
 }
 

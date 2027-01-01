@@ -159,6 +159,8 @@ use std::os::raw::c_void;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+#[doc(inline)]
+pub use winit_core::application::ios::ApplicationHandlerExtIOS;
 use winit_core::monitor::{MonitorHandle, VideoMode};
 use winit_core::window::{PlatformWindowAttributes, Window};
 

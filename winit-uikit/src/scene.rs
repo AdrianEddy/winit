@@ -18,10 +18,11 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSBundle, NSString, ns_string};
 use objc2_ui_kit::{
-    UIApplication, UICoordinateSpace, UIScreen, UIWindowScene, UIWindowSceneSessionRoleApplication,
+    UIApplication, UIApplicationState, UICoordinateSpace, UIScreen, UIWindowScene,
+    UIWindowSceneSessionRoleApplication,
 };
 
-use crate::app_state;
+use crate::app_state::{self, Phase};
 use crate::window::WinitUIWindow;
 
 // SAFETY: Creating `MainThreadBound` in a `const` context,
@@ -33,6 +34,11 @@ static CONNECTED_SCENES: MainThreadBound<Cell<usize>> =
 /// their scene disconnected. They are placed in the next scene that connects.
 // SAFETY: As above.
 static WINDOWS_WITHOUT_SCENE: MainThreadBound<RefCell<Vec<Weak<WinitUIWindow>>>> =
+    MainThreadBound::new(RefCell::new(Vec::new()), unsafe { MainThreadMarker::new_unchecked() });
+
+/// The application's scenes that are in the foreground, each with its phase.
+// SAFETY: As above.
+static SCENES_IN_FOREGROUND: MainThreadBound<RefCell<Vec<(Retained<UIWindowScene>, Phase)>>> =
     MainThreadBound::new(RefCell::new(Vec::new()), unsafe { MainThreadMarker::new_unchecked() });
 
 /// Whether the application declares a `UIApplicationSceneManifest` in its `Info.plist`, and thus
@@ -63,6 +69,39 @@ pub(crate) fn application_scene(mtm: MainThreadMarker) -> Option<Retained<UIWind
         .iter()
         .filter_map(|scene| scene.downcast::<UIWindowScene>().ok())
         .find(|scene| is_application_scene(scene))
+}
+
+/// Takes down where an application scene is now, and tells the application where that leaves it.
+///
+/// This is remembered, as [`UIScene::activationState`] changes only after the notification of it.
+///
+/// [`UIScene::activationState`]: objc2_ui_kit::UIScene::activationState
+pub(crate) fn scene_changed(mtm: MainThreadMarker, scene: &UIWindowScene, phase: Phase) {
+    let mut scenes = SCENES_IN_FOREGROUND.get(mtm).borrow_mut();
+    scenes.retain(|(it, _)| **it != *scene);
+    if phase != Phase::Background {
+        scenes.push((Retained::from(scene), phase));
+    }
+    drop(scenes);
+    app_state::handle_phase(mtm, scenes_phase(mtm));
+}
+
+/// Where the application is by its scenes: where the foremost one is.
+fn scenes_phase(mtm: MainThreadMarker) -> Phase {
+    let scenes = SCENES_IN_FOREGROUND.get(mtm).borrow();
+    scenes.iter().map(|(_, phase)| *phase).max().unwrap_or(Phase::Background)
+}
+
+/// Where the application is as it has launched, which UIKit tells only to scenes.
+pub(crate) fn phase_at_launch(mtm: MainThreadMarker) -> Phase {
+    if uses_scenes() {
+        return scenes_phase(mtm);
+    }
+    match UIApplication::sharedApplication(mtm).applicationState() {
+        UIApplicationState::Active => Phase::Active,
+        UIApplicationState::Background => Phase::Background,
+        _ => Phase::Inactive,
+    }
 }
 
 /// Whether `scene` shows the application's windows.
@@ -122,6 +161,9 @@ pub(crate) fn scene_did_disconnect(mtm: MainThreadMarker, scene: &UIWindowScene)
             add_window_without_scene(&window);
         }
     }
+
+    // UIKit has it enter the background before.
+    scene_changed(mtm, scene, Phase::Background);
 
     let connected = CONNECTED_SCENES.get(mtm);
     connected.set(connected.get().saturating_sub(1));

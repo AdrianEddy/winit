@@ -4,6 +4,7 @@ use crate::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use crate::event_loop::ActiveEventLoop;
 use crate::window::WindowId;
 
+pub mod ios;
 pub mod macos;
 
 /// The handler of application-level events.
@@ -355,6 +356,14 @@ pub trait ApplicationHandler {
     fn macos_handler(&mut self) -> Option<&mut dyn macos::ApplicationHandlerExtMacOS> {
         None
     }
+
+    /// The iOS-specific handler.
+    ///
+    /// The return value from this should not change at runtime.
+    #[inline(always)]
+    fn ios_handler(&mut self) -> Option<&mut dyn ios::ApplicationHandlerExtIOS> {
+        None
+    }
 }
 
 #[deny(clippy::missing_trait_methods)]
@@ -423,6 +432,11 @@ impl<A: ?Sized + ApplicationHandler> ApplicationHandler for &mut A {
     fn macos_handler(&mut self) -> Option<&mut dyn macos::ApplicationHandlerExtMacOS> {
         (**self).macos_handler()
     }
+
+    #[inline]
+    fn ios_handler(&mut self) -> Option<&mut dyn ios::ApplicationHandlerExtIOS> {
+        (**self).ios_handler()
+    }
 }
 
 #[deny(clippy::missing_trait_methods)]
@@ -490,5 +504,10 @@ impl<A: ?Sized + ApplicationHandler> ApplicationHandler for Box<A> {
     #[inline]
     fn macos_handler(&mut self) -> Option<&mut dyn macos::ApplicationHandlerExtMacOS> {
         (**self).macos_handler()
+    }
+
+    #[inline]
+    fn ios_handler(&mut self) -> Option<&mut dyn ios::ApplicationHandlerExtIOS> {
+        (**self).ios_handler()
     }
 }

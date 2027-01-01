@@ -10,7 +10,10 @@ use objc2_ui_kit::{
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
     UIApplicationDidReceiveMemoryWarningNotification, UIApplicationWillEnterForegroundNotification,
     UIApplicationWillResignActiveNotification, UIApplicationWillTerminateNotification,
-    UISceneDidDisconnectNotification, UISceneWillConnectNotification, UIScreen, UIWindowScene,
+    UISceneDidActivateNotification, UISceneDidDisconnectNotification,
+    UISceneDidEnterBackgroundNotification, UISceneWillConnectNotification,
+    UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UIScreen,
+    UIWindowScene,
 };
 use rwh_06::HasDisplayHandle;
 use tracing::debug_span;
@@ -28,7 +31,7 @@ use winit_core::event_loop::{
 use winit_core::monitor::MonitorHandle as CoreMonitorHandle;
 use winit_core::window::{Theme, Window as CoreWindow};
 
-use super::app_state::{AppState, send_occluded_event_for_all_windows};
+use super::app_state::{AppState, Phase, send_occluded_event_for_all_windows};
 use crate::monitor::MonitorHandle;
 use crate::window::Window;
 use crate::{app_state, monitor, scene};
@@ -137,6 +140,7 @@ pub struct EventLoop {
     _will_terminate_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     _did_receive_memory_warning_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     _scene_will_connect_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    _scene_phase_observers: [Retained<ProtocolObject<dyn NSObjectProtocol>>; 4],
     _scene_did_disconnect_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 
     _tracing_observers: Option<(MainRunLoopObserver, MainRunLoopObserver)>,
@@ -178,6 +182,7 @@ impl EventLoop {
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
                 let _entered = debug_span!("UIApplicationDidBecomeActiveNotification").entered();
+                application_changed(mtm, Phase::Active);
                 app_state::handle_resumed(mtm)
             },
         );
@@ -187,6 +192,7 @@ impl EventLoop {
             unsafe { UIApplicationWillResignActiveNotification },
             move |_| {
                 let _entered = debug_span!("UIApplicationWillResignActiveNotification").entered();
+                application_changed(mtm, Phase::Inactive);
                 app_state::handle_suspended(mtm)
             },
         );
@@ -203,6 +209,7 @@ impl EventLoop {
                 // The `object` in `UIApplicationWillEnterForegroundNotification` is documented to
                 // be `UIApplication`.
                 let app = app.downcast::<UIApplication>().unwrap();
+                application_changed(mtm, Phase::Inactive);
                 send_occluded_event_for_all_windows(&app, false);
             },
         );
@@ -218,6 +225,7 @@ impl EventLoop {
                 // The `object` in `UIApplicationDidEnterBackgroundNotification` is documented to be
                 // `UIApplication`.
                 let app = app.downcast::<UIApplication>().unwrap();
+                application_changed(mtm, Phase::Background);
                 send_occluded_event_for_all_windows(&app, true);
             },
         );
@@ -258,6 +266,28 @@ impl EventLoop {
                 }
             },
         );
+        // The scenes' own notifications, as the application's are of all its scenes together, those
+        // of the system included.
+        let scene_observer = |name, phase| {
+            create_observer(&center, name, move |notification| {
+                let _entered = debug_span!("UIScene notification", ?phase).entered();
+                if let Some(scene) = application_scene(notification) {
+                    scene::scene_changed(mtm, &scene, phase);
+                }
+            })
+        };
+        let _scene_phase_observers = unsafe {
+            [
+                // `sceneWillEnterForeground:`
+                scene_observer(UISceneWillEnterForegroundNotification, Phase::Inactive),
+                // `sceneDidBecomeActive:`
+                scene_observer(UISceneDidActivateNotification, Phase::Active),
+                // `sceneWillResignActive:`
+                scene_observer(UISceneWillDeactivateNotification, Phase::Inactive),
+                // `sceneDidEnterBackground:`
+                scene_observer(UISceneDidEnterBackgroundNotification, Phase::Background),
+            ]
+        };
         let _scene_did_disconnect_observer = create_observer(
             &center,
             // `sceneDidDisconnect:`
@@ -333,6 +363,7 @@ impl EventLoop {
             _will_terminate_observer,
             _did_receive_memory_warning_observer,
             _scene_will_connect_observer,
+            _scene_phase_observers,
             _scene_did_disconnect_observer,
             _tracing_observers,
             _wakeup_observer,
@@ -343,6 +374,13 @@ impl EventLoop {
 
     pub fn window_target(&self) -> &dyn RootActiveEventLoop {
         &self.window_target
+    }
+}
+
+/// Tells the application where its user interface is, unless its scenes do.
+fn application_changed(mtm: MainThreadMarker, phase: Phase) {
+    if !scene::uses_scenes() {
+        app_state::handle_phase(mtm, phase);
     }
 }
 
