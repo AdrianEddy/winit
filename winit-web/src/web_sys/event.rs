@@ -47,7 +47,8 @@ pub fn pointer_buttons(event: &MouseEvent) -> ButtonsState {
 }
 
 pub fn event_time(event: &Event) -> Option<EventTime> {
-    Some(EventTime(Duration::from_secs_f64(event.time_stamp() / 1000.0)))
+    // It is negative for an event from before the page's time began.
+    Duration::try_from_secs_f64(event.time_stamp() / 1000.0).ok().map(EventTime)
 }
 
 pub fn raw_button(event: &MouseEvent) -> Option<u16> {
