@@ -243,6 +243,9 @@ impl Dispatch2<ZwpTabletToolV2, WinitState> for TabletToolData {
                                 },
                                 _ => None,
                             };
+                            if let Some(down) = window.tablet_down.clone() {
+                                window.last_input = Some(down);
+                            }
 
                             WindowEvent::PointerButton {
                                 device_id: None,

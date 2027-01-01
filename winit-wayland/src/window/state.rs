@@ -113,7 +113,8 @@ pub struct WindowState {
     /// The seat and serial of the touch currently down on the window, if any.
     pub touch_down: Option<(WlSeat, u32)>,
 
-    /// The seat and serial of the latest key press, button press or touch down on the window.
+    /// The seat and serial of the latest key press, button press, touch down or press of a tablet
+    /// tool's tip or button on the window.
     pub last_input: Option<(WlSeat, u32)>,
     /// The seat and serial of the tablet tool currently down on the window, if any.
     pub tablet_down: Option<(WlSeat, u32)>,

@@ -28,6 +28,14 @@ use dpi::{LogicalSize, PhysicalSize};
 use rustix::event::{PollFd, PollFlags};
 use wayland_backend::client::Backend;
 use wayland_client::Connection;
+use wayland_protocols::wp::tablet::zv2::server::zwp_tablet_manager_v2::{self, ZwpTabletManagerV2};
+use wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2::{self, ZwpTabletSeatV2};
+use wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2::{self, ZwpTabletToolV2};
+use wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2::{self, ZwpTabletV2};
+use wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::{
+    self, XdgActivationTokenV1,
+};
+use wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::{self, XdgActivationV1};
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::{
     self, ZxdgDecorationManagerV1,
 };
@@ -47,11 +55,13 @@ use wayland_server::protocol::wl_callback::{self, WlCallback};
 use wayland_server::protocol::wl_compositor::{self, WlCompositor};
 use wayland_server::protocol::wl_output::{self, WlOutput};
 use wayland_server::protocol::wl_region::{self, WlRegion};
+use wayland_server::protocol::wl_seat::{self, WlSeat};
 use wayland_server::protocol::wl_shm::{self, WlShm};
 use wayland_server::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_server::protocol::wl_subcompositor::{self, WlSubcompositor};
 use wayland_server::protocol::wl_subsurface::{self, WlSubsurface};
 use wayland_server::protocol::wl_surface::{self, WlSurface};
+use wayland_server::protocol::wl_touch::{self, WlTouch};
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, ListeningSocket, New,
     Resource,
@@ -593,6 +603,12 @@ pub struct Server {
     attached: HashMap<ObjectId, BufferInfo>,
     /// Every commit of a subsurface with a buffer, in order.
     pub commits: Vec<Commit>,
+    /// The client's tablets, as it asked the seat for them.
+    tablets: Option<ZwpTabletSeatV2>,
+    /// The input serial of the activation token that the client is asking for.
+    token_serial: Option<u32>,
+    /// The input serial, if any, of every activation token that the client asked for, in order.
+    pub token_serials: Vec<Option<u32>>,
 }
 
 /// A subsurface's commit of a buffer.
@@ -690,6 +706,9 @@ impl Server {
         display.create_global::<Self, WlCompositor, ()>(6, ());
         display.create_global::<Self, WlShm, ()>(1, ());
         display.create_global::<Self, XdgWmBase, ()>(3, ());
+        display.create_global::<Self, WlSeat, ()>(1, ());
+        display.create_global::<Self, ZwpTabletManagerV2, ()>(1, ());
+        display.create_global::<Self, XdgActivationV1, ()>(1, ());
         if globals.subcompositor {
             display.create_global::<Self, WlSubcompositor, ()>(1, ());
         }
@@ -720,7 +739,35 @@ impl Server {
             parents: HashMap::new(),
             attached: HashMap::new(),
             commits: Vec::new(),
+            tablets: None,
+            token_serial: None,
+            token_serials: Vec::new(),
         }
+    }
+
+    /// A pen taps the client's first window once. Returns the serial of the touch.
+    pub fn tap_with_pen(&mut self) -> u32 {
+        let (near, down) = (self.next_serial(), self.next_serial());
+        let tablets = self.tablets.as_ref().expect("the client asked for the seat's tablets");
+        let client = tablets.client().expect("the client is connected");
+        let tablet = client.create_resource::<ZwpTabletV2, (), Self>(&self.display, 1, ());
+        let tablet = tablet.expect("a tablet");
+        tablets.tablet_added(&tablet);
+        tablet.done();
+        let pen = client.create_resource::<ZwpTabletToolV2, (), Self>(&self.display, 1, ());
+        let pen = pen.expect("a pen");
+        tablets.tool_added(&pen);
+        pen._type(zwp_tablet_tool_v2::Type::Pen);
+        pen.done();
+        pen.proximity_in(near, &tablet, self.surface());
+        pen.motion(100.0, 100.0);
+        pen.down(down);
+        pen.frame(10);
+        pen.up();
+        pen.frame(20);
+        pen.proximity_out();
+        pen.frame(30);
+        down
     }
 
     /// The header bar commits of toplevel `index`.
@@ -1213,6 +1260,91 @@ impl Dispatch<XdgToplevel, ()> for Server {
     }
 }
 
+impl GlobalDispatch<WlSeat, ()> for Server {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WlSeat>,
+        (): &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ()).capabilities(wl_seat::Capability::Touch);
+    }
+}
+
+impl Dispatch<WlSeat, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlSeat,
+        request: wl_seat::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_seat::Request::GetTouch { id } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletManagerV2, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpTabletManagerV2,
+        request: zwp_tablet_manager_v2::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_tablet_manager_v2::Request::GetTabletSeat { tablet_seat, .. } = request {
+            state.tablets = Some(data_init.init(tablet_seat, ()));
+        }
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &XdgActivationV1,
+        request: xdg_activation_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let xdg_activation_v1::Request::GetActivationToken { id } = request {
+            data_init.init(id, ());
+        }
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        token: &XdgActivationTokenV1,
+        request: xdg_activation_token_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_activation_token_v1::Request::SetSerial { serial, .. } => {
+                state.token_serial = Some(serial);
+            },
+            xdg_activation_token_v1::Request::Commit => {
+                let serial = state.token_serial.take();
+                state.token_serials.push(serial);
+                token.done("token".into());
+            },
+            _ => {},
+        }
+    }
+}
+
 /// Globals with nothing to say when bound.
 macro_rules! silent_globals {
     ($($interface:ty),*) => {$(
@@ -1231,7 +1363,14 @@ macro_rules! silent_globals {
     )*};
 }
 
-silent_globals!(WlCompositor, ZxdgDecorationManagerV1, ZxdgOutputManagerV1, WlSubcompositor);
+silent_globals!(
+    WlCompositor,
+    WlSubcompositor,
+    XdgActivationV1,
+    ZwpTabletManagerV2,
+    ZxdgDecorationManagerV1,
+    ZxdgOutputManagerV1
+);
 
 /// Objects whose requests change nothing a test reads.
 macro_rules! ignored_requests {
@@ -1255,5 +1394,9 @@ ignored_requests!(
     WlSubsurface: wl_subsurface::Request,
     WlCallback: wl_callback::Request,
     WlRegion: wl_region::Request,
+    WlTouch: wl_touch::Request,
+    ZwpTabletSeatV2: zwp_tablet_seat_v2::Request,
+    ZwpTabletToolV2: zwp_tablet_tool_v2::Request,
+    ZwpTabletV2: zwp_tablet_v2::Request,
     ZxdgOutputV1: zxdg_output_v1::Request
 );
