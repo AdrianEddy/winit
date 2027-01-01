@@ -122,6 +122,8 @@ pub struct AppConfig {
     pub theme: Option<Theme>,
     /// Whether every window is made without decorations.
     pub undecorated: bool,
+    /// What else every window is made with.
+    pub attributes: Option<fn(WindowAttributes) -> WindowAttributes>,
 }
 
 /// [`scripted`], with `setup`.
@@ -406,6 +408,10 @@ impl App {
             .with_surface_size(LogicalSize::new(400.0, 300.0))
             .with_theme(self.config.theme)
             .with_decorations(!self.config.undecorated);
+        let attributes = match self.config.attributes {
+            Some(with) => with(attributes),
+            None => attributes,
+        };
         let start = Instant::now();
         let window = event_loop.create_window(attributes).expect("a window");
         self.creation_times.push(start.elapsed());
@@ -675,6 +681,8 @@ struct Toplevel {
     configured: bool,
     /// The window geometry that the client set last: x, y, width and height.
     geometry: Option<[i32; 4]>,
+    /// The smallest and the largest size that the client set last. 0 is no limit.
+    limits: [[i32; 2]; 2],
 }
 
 impl Server {
@@ -774,6 +782,12 @@ impl Server {
     pub fn geometry(&self) -> [i32; 4] {
         let toplevel = self.toplevels.first().expect("the client's window");
         toplevel.geometry.expect("a window geometry")
+    }
+
+    /// The smallest and the largest size that the client set last for its first window. 0 is no
+    /// limit.
+    pub fn limits(&self) -> [[i32; 2]; 2] {
+        self.toplevels.first().expect("the client's window").limits
     }
 
     /// `wl_surface.preferred_buffer_scale`.
@@ -948,6 +962,7 @@ impl Dispatch<XdgSurface, WlSurface> for Server {
                     xdg_toplevel,
                     configured: false,
                     geometry: None,
+                    limits: [[0; 2]; 2],
                 });
             },
             xdg_surface::Request::SetWindowGeometry { x, y, width, height } => {
@@ -1176,6 +1191,28 @@ impl Dispatch<ZxdgToplevelDecorationV1, XdgToplevel> for Server {
     }
 }
 
+impl Dispatch<XdgToplevel, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        xdg_toplevel: &XdgToplevel,
+        request: xdg_toplevel::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let (limit, size) = match request {
+            xdg_toplevel::Request::SetMinSize { width, height } => (0, [width, height]),
+            xdg_toplevel::Request::SetMaxSize { width, height } => (1, [width, height]),
+            _ => return,
+        };
+        if let Some(toplevel) = state.toplevels.iter_mut().find(|t| t.xdg_toplevel == *xdg_toplevel)
+        {
+            toplevel.limits[limit] = size;
+        }
+    }
+}
+
 /// Globals with nothing to say when bound.
 macro_rules! silent_globals {
     ($($interface:ty),*) => {$(
@@ -1218,6 +1255,5 @@ ignored_requests!(
     WlSubsurface: wl_subsurface::Request,
     WlCallback: wl_callback::Request,
     WlRegion: wl_region::Request,
-    XdgToplevel: xdg_toplevel::Request,
     ZxdgOutputV1: zxdg_output_v1::Request
 );
